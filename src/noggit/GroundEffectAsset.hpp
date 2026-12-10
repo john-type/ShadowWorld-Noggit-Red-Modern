@@ -1,5 +1,6 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 #pragma once
+#include <ClientData.hpp>
 #include <algorithm>
 #include <charconv>
 #include <cctype>
@@ -11,10 +12,14 @@
 
 namespace Noggit::DetailDoodads
 {
-  inline std::optional<std::uint32_t> fileDataId(std::string_view value, bool retail)
+  inline std::optional<std::uint32_t> fileDataId(std::string_view value, BlizzardArchive::ClientVersion version)
   {
-    if (!retail || value.substr(0, 11) != "filedataid:") return std::nullopt;
-    value.remove_prefix(11);
+    using BlizzardArchive::ClientVersion;
+    constexpr std::string_view prefix = "filedataid:";
+    bool const uses_file_data_ids = version == ClientVersion::SL
+      || version == ClientVersion::RETAIL || version == ClientVersion::FOREVER;
+    if (!uses_file_data_ids || !value.starts_with(prefix)) return std::nullopt;
+    value.remove_prefix(prefix.size());
     std::uint32_t id = 0;
     auto const result = std::from_chars(value.data(), value.data() + value.size(), id);
     if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || !id)
@@ -22,9 +27,9 @@ namespace Noggit::DetailDoodads
     return id;
   }
 
-  inline std::string modelReference(std::string name, bool retail)
+  inline std::string modelReference(std::string name, BlizzardArchive::ClientVersion version)
   {
-    if (fileDataId(name, retail)) return name;
+    if (fileDataId(name, version)) return name;
     std::string path = "world/nodxt/detail/" + name;
     if (path.size() > 4)
     {

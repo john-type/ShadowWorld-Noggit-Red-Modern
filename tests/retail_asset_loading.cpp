@@ -10,24 +10,31 @@ void check(bool value) { if (!value) throw std::runtime_error("Retail asset regr
 int main(int argc, char** argv)
 {
   using namespace Noggit::DetailDoodads;
-  for (auto id : {218813u, 306986u, 331310u, 4294967295u})
+  using BlizzardArchive::ClientVersion;
+  for (auto const version : {ClientVersion::FOREVER, ClientVersion::SL, ClientVersion::RETAIL})
   {
-    auto ref = "filedataid:" + std::to_string(id);
-    check(modelReference(ref, true) == ref);
-    check(fileDataId(ref, true) == id);
-    check(!fileDataId(ref, false));
-    check(modelReference(ref, false) == "world/nodxt/detail/" + ref);
+    for (auto const id : {219108u, 219093u, 219100u, 219019u, 218813u, 306986u, 331310u, 4294967295u})
+    {
+      auto const ref = "filedataid:" + std::to_string(id);
+      auto const resolved = modelReference(ref, version);
+      check(resolved == ref);
+      check(fileDataId(resolved, version) == id);
+    }
+    for (auto const bad : {"filedataid:", "filedataid:0", "filedataid:-1", "filedataid:4294967296", "filedataid:1x"})
+    {
+      bool rejected = false;
+      try { modelReference(bad, version); } catch (std::runtime_error const&) { rejected = true; }
+      check(rejected);
+    }
   }
-  for (auto bad : {"filedataid:", "filedataid:0", "filedataid:-1", "filedataid:4294967296", "filedataid:1x"})
+  check(!fileDataId("filedataid:219108", ClientVersion::WOTLK));
+  check(modelReference("filedataid:219108", ClientVersion::WOTLK) == "world/nodxt/detail/filedataid:219108");
+  for (auto const version : {ClientVersion::WOTLK, ClientVersion::FOREVER, ClientVersion::SL, ClientVersion::RETAIL})
   {
-    bool rejected = false;
-    try { fileDataId(bad, true); } catch (std::runtime_error const&) { rejected = true; }
-    check(rejected);
-  }
-  for (bool retail : {false, true})
-  {
-    check(modelReference("grass.MDX", retail) == "world/nodxt/detail/grass.m2");
-    check(modelReference("grass.m2", retail) == "world/nodxt/detail/grass.m2");
+    check(!fileDataId("grass.MDX", version));
+    check(modelReference("grass.MDX", version) == "world/nodxt/detail/grass.m2");
+    check(modelReference("grass.MDL", version) == "world/nodxt/detail/grass.m2");
+    check(modelReference("grass.m2", version) == "world/nodxt/detail/grass.m2");
   }
   using Noggit::Format::isPlaneOnlyGroup;
   std::vector<char> chunk(24);

@@ -979,12 +979,12 @@ namespace Noggit
                 // Load preview render. A few stock records reference models that
                 // no longer ship (dead Tirisfal/Silverpine/Arathi entries) - a
                 // failed render must not abort filling the other slots
-                bool const retail = Noggit::Application::NoggitApplication::instance()->clientData()->version()
-                    == BlizzardArchive::ClientVersion::RETAIL;
+                auto const version = Noggit::Application::NoggitApplication::instance()->clientData()->version();
                 QString filepath = filename;
                 try
                 {
-                    filepath = QString::fromStdString((retail ? Noggit::DetailDoodads::modelReference(filename.toStdString(), true) : "world/nodxt/detail/" + filename.toStdString()));
+                    filepath = QString::fromStdString(
+                        Noggit::DetailDoodads::modelReference(filename.toStdString(), version));
                     _preview_renderer->setModelOffscreen(filepath.toStdString());
                     list_item->setIcon(*_preview_renderer->renderToPixmap());
                     list_item->setToolTip(filepath);

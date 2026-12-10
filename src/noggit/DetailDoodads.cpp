@@ -292,12 +292,11 @@ void Noggit::DetailDoodads::generate(MapChunk* chunk, int density, NoggitRenderC
 
     DBCFile::Record record = gGroundEffectDoodadDB.getByID(id);
 
-    bool const retail = Noggit::Application::NoggitApplication::instance()->clientData()->version()
-      == BlizzardArchive::ClientVersion::RETAIL;
-    auto const path = modelReference(record.getString(GroundEffectDoodadDB::Filename), retail);
-    auto const modelId = fileDataId(path, retail);
+    auto* client = Noggit::Application::NoggitApplication::instance()->clientData();
+    auto const path = modelReference(record.getString(GroundEffectDoodadDB::Filename), client->version());
+    auto const modelId = fileDataId(path, client->version());
     auto key = modelId ? BlizzardArchive::Listfile::FileKey(*modelId) : BlizzardArchive::Listfile::FileKey(path);
-    if (modelId) key.deduceOtherComponent(Noggit::Application::NoggitApplication::instance()->clientData()->listfile());
+    if (modelId) key.deduceOtherComponent(client->listfile());
 
     dm.align = record.getUInt(GroundEffectDoodadDB::Flags) & 1;
     dm.index = static_cast<int>(out.models.size());

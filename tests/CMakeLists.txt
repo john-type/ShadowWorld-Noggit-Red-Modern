@@ -19,9 +19,16 @@ foreach(name IN ITEMS
     retail_object_tables retail_object_transfer terrain_holes)
   noggit_test(${name} ${name}.cpp)
 endforeach()
+target_include_directories(retail_asset_loading PRIVATE "${NOGGIT_SOURCE}/external/blizzard-archive-library/include")
 noggit_test(uid_geometry uid_geometry.cpp "${NOGGIT_SOURCE}/noggit/formats/adt/UidRepairGeometry.cpp")
 noggit_test(terrain_lod_updater terrain_lod_updater.cpp
   "${NOGGIT_SOURCE}/noggit/formats/adt/TerrainLodUpdater.cpp")
+
+find_package(Python3 QUIET COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME compare_azeroth_31_28
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/test_compare_azeroth_31_28.py")
+endif()
 
 find_package(Qt5 QUIET COMPONENTS Core Widgets)
 if(Qt5_FOUND)

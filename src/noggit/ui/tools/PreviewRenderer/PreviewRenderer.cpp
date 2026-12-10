@@ -92,9 +92,8 @@ void PreviewRenderer::setModel(std::string const &filename)
 
   // add new model instance
   QString q_filename = QString(filename.c_str());
-  bool const retail = Noggit::Application::NoggitApplication::instance()->clientData()->version()
-    == BlizzardArchive::ClientVersion::RETAIL;
-  auto const id = Noggit::DetailDoodads::fileDataId(filename, retail);
+  auto* client = Noggit::Application::NoggitApplication::instance()->clientData();
+  auto const id = Noggit::DetailDoodads::fileDataId(filename, client->version());
 
   if (q_filename.endsWith(".wmo"))
   {
@@ -106,7 +105,7 @@ void PreviewRenderer::setModel(std::string const &filename)
   else if (id || q_filename.endsWith(".m2"))
   {
     auto key = id ? BlizzardArchive::Listfile::FileKey(*id) : BlizzardArchive::Listfile::FileKey(filename);
-    if (id) key.deduceOtherComponent(Noggit::Application::NoggitApplication::instance()->clientData()->listfile());
+    if (id) key.deduceOtherComponent(client->listfile());
     auto& instance = _model_instances.emplace_back(key, _context);
     instance.model->wait_until_loaded();
     instance.recalcExtents();

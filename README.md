@@ -262,6 +262,8 @@ The executable is written to `build/bin/Release`. Run
 window instead of automatically loading the configured or favorite
 project.
 
+For the `forever-editor` branch, see the [Forever Phase 1 build and live test guide](docs/forever-phase1.md) and the [Azeroth export validation guide](docs/forever-azeroth-export-validation.md).
+
 ## Development Philosophy
 
 The goal is not to replace WotLK support with one hard-coded modern

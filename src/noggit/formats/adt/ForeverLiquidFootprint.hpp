@@ -25,6 +25,7 @@ namespace Noggit::Formats::ADT::ForeverLiquid
   {
     Footprint protectedCells;
     Footprint dryOceanCells;
+    Footprint dryOceanLodOnly;
   };
 
   namespace detail
@@ -257,20 +258,22 @@ namespace Noggit::Formats::ADT::ForeverLiquid
       return result;
     }
 
+    inline bool dryOceanSample(Bytes const& raster, unsigned x, unsigned y)
+    {
+      auto const p = ((y + 2) * 132 + x + 2) * 8;
+      return RetailLiquid::word(raster, p, 2) > 0x8000u
+          && RetailLiquid::word(raster, p + 4, 2) == 0
+          && RetailLiquid::word(raster, p + 6, 2) == 0;
+    }
+
     inline bool dryOceanNeighborhood(Bytes const& raster, unsigned x, unsigned y)
     {
       // Native raster sample (x+2,y+2) carries the depth for ROOT cell (x,y).
       // Require the surrounding samples to agree that it is dry. readPatches
       // verifies finiteness before we inspect the half-float sign and zero bits.
-      for (unsigned dy = 1; dy <= 3; ++dy)
-        for (unsigned dx = 1; dx <= 3; ++dx)
-        {
-          auto const p = ((y + dy) * 132 + x + dx) * 8;
-          auto const distance = RetailLiquid::word(raster, p, 2);
-          if (distance <= 0x8000u || RetailLiquid::word(raster, p + 4, 2) != 0
-              || RetailLiquid::word(raster, p + 6, 2) != 0)
-            return false;
-        }
+      for (unsigned ny = y - 1; ny <= y + 1; ++ny)
+        for (unsigned nx = x - 1; nx <= x + 1; ++nx)
+          if (!dryOceanSample(raster, nx, ny)) return false;
       return true;
     }
 
@@ -313,19 +316,28 @@ namespace Noggit::Formats::ADT::ForeverLiquid
     if (liquid.active != lodLayers.visible)
       throw std::runtime_error("Forever MH2O and MLLD visibility differ");
     auto const used = liquid.active | liquid.attributes | lodLayers.depth;
-    if (!raster) return {detail::includePerimeter(used), {}};
+    if (!raster) return {detail::includePerimeter(used), {}, {}};
     auto const bounds = detail::readPatches(*raster, *patches, liquid);
     // Retain the original protection around true water, other patch types
     // and any part of the ocean rectangle whose dry status is uncertain.
-    auto const candidates = bounds.ocean & ~detail::includePerimeter(used | bounds.other);
+    auto const shoreline = detail::includePerimeter(used);
+    auto const ocean_domain = detail::includePerimeter(bounds.ocean);
+    auto const candidates = ocean_domain & ~detail::includePerimeter(bounds.other) & ~used;
     Footprint dryOcean;
+    Footprint dryLodOnly;
     // The shared apron still has the original protection. This tile cannot
     // certify the neighbors' inputs to their raster and distant meshes.
     for (unsigned y = 2; y < side - 2; ++y)
       for (unsigned x = 2; x < side - 2; ++x)
-        if (candidates.test(y * side + x) && detail::dryOceanNeighborhood(*raster, x, y))
-          dryOcean.set(y * side + x);
-    return {detail::includePerimeter(used | bounds.ocean | bounds.other) & ~dryOcean, dryOcean};
+      {
+        auto const cell = y * side + x;
+        if (!candidates.test(cell)) continue;
+        if (!shoreline.test(cell) && detail::dryOceanNeighborhood(*raster, x, y))
+          (bounds.ocean.test(cell) ? dryOcean : dryLodOnly).set(cell);
+        else if (bounds.ocean.test(cell) && shoreline.test(cell) && detail::dryOceanSample(*raster, x, y))
+          dryLodOnly.set(cell);
+      }
+    return {detail::includePerimeter(used | bounds.ocean | bounds.other) & ~dryOcean, dryOcean, dryLodOnly};
   }
 
   // A strictly dry companion LOD has the empty water bounds and no liquid

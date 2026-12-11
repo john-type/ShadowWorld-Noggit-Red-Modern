@@ -90,8 +90,7 @@ namespace
   }
 
   Bytes canonicalEdit(ShadowlandsADTBackingStore const& backing, std::size_t selected,
-                      bool alpha_change, bool effect_change, bool height_change,
-                      std::size_t height_sample = 0, float height_delta = 1.f)
+                      bool alpha_change, bool effect_change)
   {
     auto const& native_root = backing.part(ShadowlandsADTPart::Root).bytes;
     auto const& native_tex = backing.part(ShadowlandsADTPart::Tex0).bytes;
@@ -121,20 +120,6 @@ namespace
 
       Bytes cell;
       Terrain::append(cell, raw(header));
-      if (i == selected && height_change)
-      {
-        auto const sub = Terrain::parse(root[i].subspan(sizeof(header)));
-        auto const* mcv = Terrain::find(sub, Terrain::tag("MCVT"));
-        check(mcv && mcv->body.size() == 580, "Missing fixture heights");
-        Bytes heights(mcv->body.begin(), mcv->body.end());
-        float sample;
-        check(height_sample < 145, "Fixture height sample is out of range");
-        auto* const vertex = heights.data() + height_sample * sizeof(float);
-        std::memcpy(&sample, vertex, sizeof(sample));
-        sample += height_delta;
-        std::memcpy(vertex, &sample, sizeof(sample));
-        Terrain::appendPart(cell, Terrain::tag("MCVT"), heights);
-      }
       if (i == selected && (alpha_change || effect_change))
       {
         auto native = Terrain::readTextures(Terrain::parse(tex0[i]));
@@ -161,6 +146,208 @@ namespace
       Terrain::appendPart(canonical, Terrain::tag("MCNK"), cell);
     }
     return canonical;
+  }
+
+  struct HeightBrush
+  {
+    float x, y, radius; // Terrain cells, including the half-grid center samples.
+    float delta;      // Yards at the center of the stroke.
+  };
+
+  struct HeightFixtureEdit
+  {
+    Bytes canonical;
+    Bytes expected_root;
+    ForeverChunkEdits chunks{};
+    ForeverHeightEdits heights;
+    unsigned changed_samples = 0;
+
+    void applyTo(ForeverSaveOptions& options) const
+    {
+      options.chunks = chunks;
+      options.heights = heights;
+    }
+  };
+
+  HeightFixtureEdit canonicalHeightEdit(Bytes const& original_root, auto target_at)
+  {
+    HeightFixtureEdit edit;
+    edit.expected_root = original_root;
+    auto const cells = mcnks(original_root);
+    for (unsigned ordinal = 0; ordinal < cells.size(); ++ordinal)
+    {
+      auto const& cell = cells[ordinal];
+      MapChunkHeader header{};
+      std::memcpy(&header, cell.data(), sizeof(header));
+      auto const parts = Terrain::parse(cell.subspan(sizeof(header)));
+      auto const* heights = Terrain::find(parts, Terrain::tag("MCVT"));
+      std::array<float, 145> vertices;
+      check(heights && heights->body.size() == sizeof(vertices), "Missing native fixture heights");
+      auto const offset = heights->body.data() - original_root.data();
+      auto* output = edit.expected_root.data() + offset;
+      for (unsigned row = 0, index = 0; row < 17; ++row)
+        for (unsigned column = 0; column < (row % 2 ? 8 : 9); ++column, ++index)
+        {
+          float relative;
+          std::memcpy(&relative, heights->body.data() + index * sizeof(float), sizeof(relative));
+          auto const before = header.ypos + relative;
+          auto const x = header.ix * 8 + column + 0.5f * (row % 2);
+          auto const y = header.iy * 8 + 0.5f * row;
+          vertices[index] = target_at(ordinal, index, x, y, before);
+          if (vertices[index] == before)
+            continue;
+          edit.heights[ordinal].push_back({index, before, vertices[index]});
+          auto const native_offset = vertices[index] - header.ypos;
+          std::memcpy(output + index * sizeof(float), &native_offset, sizeof(native_offset));
+          edit.chunks[ordinal] = editMask(Edit::Height);
+          ++edit.changed_samples;
+        }
+      // The actual legacy MapChunk serializer bases every relative sample on
+      // current vertex zero. Its data can round trip to a different float.
+      header.ypos = vertices.front();
+      for (auto& z : vertices) z -= header.ypos;
+      Bytes canonical_cell;
+      Terrain::append(canonical_cell, raw(header));
+      if (edit.chunks[ordinal])
+        Terrain::appendPart(canonical_cell, Terrain::tag("MCVT"), raw(vertices));
+      Terrain::appendPart(edit.canonical, Terrain::tag("MCNK"), canonical_cell);
+    }
+    return edit;
+  }
+
+  HeightFixtureEdit canonicalBrushEdit(Bytes const& original_root, HeightBrush brush)
+  {
+    auto edit = canonicalHeightEdit(original_root, [brush](unsigned, unsigned, float x, float y, float before) {
+      auto const dx = x - brush.x;
+      auto const dy = y - brush.y;
+      auto const falloff = 1.f - std::sqrt(dx * dx + dy * dy) / brush.radius;
+      return before + brush.delta * std::max(0.f, falloff);
+    });
+    check(edit.changed_samples > 1, "The terrain brush did not cover multiple native vertices");
+    return edit;
+  }
+
+  HeightFixtureEdit canonicalSingleHeightEdit(Bytes const& original_root, unsigned chunk, unsigned sample,
+                                              float delta)
+  {
+    auto edit = canonicalHeightEdit(original_root, [=](unsigned ordinal, unsigned index, float, float, float before) {
+      return ordinal == chunk && index == sample ? before + delta : before;
+    });
+    check(edit.changed_samples == 1, "Expected one intentional height sample change");
+    return edit;
+  }
+
+  struct HeightSamples
+  {
+    float base;
+    ByteView bytes;
+
+    float relative(unsigned sample) const
+    {
+      float value;
+      std::memcpy(&value, bytes.data() + sample * sizeof(float), sizeof(value));
+      return value;
+    }
+    float absolute(unsigned sample) const { return base + relative(sample); }
+  };
+
+  HeightSamples heightSamples(ByteView cell)
+  {
+    float base;
+    std::memcpy(&base, cell.data() + offsetof(MapChunkHeader, ypos), sizeof(base));
+    auto const parts = Terrain::parse(cell.subspan(sizeof(MapChunkHeader)));
+    auto const* heights = Terrain::find(parts, Terrain::tag("MCVT"));
+    check(heights && heights->body.size() == 145 * sizeof(float), "Missing persisted height samples");
+    return {base, heights->body};
+  }
+
+  bool sameHeightBits(float a, float b)
+  {
+    return std::memcmp(&a, &b, sizeof(a)) == 0;
+  }
+
+  void checkSavedHeights(Bytes const& original, Bytes const& result, ForeverHeightEdits const& edits)
+  {
+    auto const old_cells = mcnks(original);
+    auto const new_cells = mcnks(result);
+    auto restored = result;
+    for (unsigned chunk = 0; chunk < old_cells.size(); ++chunk)
+    {
+      if (edits[chunk].empty()) continue;
+      auto const old = heightSamples(old_cells[chunk]);
+      auto const saved = heightSamples(new_cells[chunk]);
+      auto const same_base = sameHeightBits(old.base, saved.base);
+      for (unsigned vertex = 0; vertex < 145; ++vertex)
+      {
+        auto const intent = std::ranges::find(edits[chunk], vertex, &ForeverHeightEdit::vertex);
+        if (intent != edits[chunk].end())
+          check(sameHeightBits(saved.absolute(vertex), intent->after), "The authored height was not saved exactly");
+        else
+          check(sameHeightBits(saved.absolute(vertex), old.absolute(vertex))
+                  && (!same_base || sameHeightBits(saved.relative(vertex), old.relative(vertex))),
+                "A terrain sample outside the edit changed");
+      }
+      auto const sample_offset = saved.bytes.data() - result.data();
+      auto const base_offset = new_cells[chunk].data() - result.data() + offsetof(MapChunkHeader, ypos);
+      std::copy(old.bytes.begin(), old.bytes.end(), restored.begin() + sample_offset);
+      std::memcpy(restored.data() + base_offset, &old.base, sizeof(old.base));
+    }
+    check(restored == original, "A height edit changed other ROOT bytes, including possible native liquid");
+  }
+
+  void checkExactHeightEncoding(Bytes const& original_root, std::string_view tile)
+  {
+    auto const cells = mcnks(original_root);
+    if (tile == "32_26")
+    {
+      constexpr unsigned chunk = 4 * 16 + 7;
+      constexpr unsigned shore_vertex = 25; // Shared by protected cells (63,32) and (64,32).
+      auto const original = heightSamples(cells[chunk]);
+      auto const edit = canonicalSingleHeightEdit(original_root, chunk, 0, 0.33f);
+      auto const canonical = mcnks(edit.canonical)[chunk];
+      auto const rebased = heightSamples(canonical);
+      check(!sameHeightBits(rebased.base, original.base)
+            && !sameHeightBits(rebased.absolute(shore_vertex), original.absolute(shore_vertex)),
+            "The stock fixture no longer exposes legacy rebase rounding at the shoreline");
+
+      auto const native = Terrain::rewriteRoot(cells[chunk], canonical, editMask(Edit::Height),
+                                                Terrain::all_mapping_cells, edit.heights[chunk]);
+      check(std::ranges::equal(native, mcnks(edit.expected_root)[chunk]),
+            "Persisting vertex zero did not preserve the base and exact untouched samples");
+
+      constexpr unsigned ulp_vertex = 1;
+      auto const before = original.absolute(ulp_vertex);
+      auto const next = std::nextafter(before, std::numeric_limits<float>::infinity());
+      auto const tiny = canonicalSingleHeightEdit(original_root, chunk, ulp_vertex, next - before);
+      auto const updated = Terrain::rewriteRoot(cells[chunk], mcnks(tiny.canonical)[chunk], editMask(Edit::Height),
+                                                Terrain::all_mapping_cells, tiny.heights[chunk]);
+      check(std::ranges::equal(updated, mcnks(tiny.expected_root)[chunk])
+            && sameHeightBits(heightSamples(updated).absolute(ulp_vertex), next),
+            "A genuine one-ULP edit was lost or changed unrelated samples");
+    }
+    if (tile == "31_26")
+    {
+      constexpr unsigned chunk = 6 * 16 + 7;
+      constexpr float target = 0.18188782036304474f;
+      auto const original = heightSamples(cells[chunk]);
+      auto const edit = canonicalHeightEdit(original_root, [](unsigned ordinal, unsigned index, float, float, float before) {
+        return ordinal == chunk && index == 0 ? target : before;
+      });
+      check(edit.changed_samples == 1, "Expected one deliberately unrepresentable fixed-base target");
+      auto const rounded = target - original.base;
+      check(original.base + rounded != target
+            && original.base + std::nextafter(rounded, -std::numeric_limits<float>::infinity()) != target
+            && original.base + std::nextafter(rounded, std::numeric_limits<float>::infinity()) != target,
+            "The stock fallback fixture now has a native-base representation");
+      auto const updated = Terrain::rewriteRoot(cells[chunk], mcnks(edit.canonical)[chunk], editMask(Edit::Height),
+                                                Terrain::all_mapping_cells, edit.heights[chunk]);
+      auto const saved = heightSamples(updated);
+      check(sameHeightBits(saved.absolute(0), target) && sameHeightBits(saved.base, -0.0f),
+            "The verified base fallback did not encode the exact authored target");
+      for (unsigned sample = 1; sample < 145; ++sample)
+        check(sameHeightBits(saved.absolute(sample), original.absolute(sample)),
+              "Changing the fallback base changed the decoded height of an untouched sample");
+    }
   }
 
   void checkChangedOnly(Bytes const& before, Bytes const& after, std::size_t expected)
@@ -212,8 +399,8 @@ namespace
           "The deleted UID survives in a native placement table");
   }
 
-  void expectFailure(ShadowlandsADTBackingStore const& backing, Bytes const& canonical,
-                     ForeverSaveOptions const& options, std::string const& expected)
+  std::string expectFailure(ShadowlandsADTBackingStore const& backing, Bytes const& canonical,
+                            ForeverSaveOptions const& options, std::string const& expected)
   {
     published.clear();
     try
@@ -224,9 +411,9 @@ namespace
     {
       check(std::string(error.what()).find(expected) != std::string::npos, error.what());
       check(published.empty(), "A failed validation published files");
-      return;
+      return error.what();
     }
-    throw std::runtime_error("Malformed/missing horizon unexpectedly passed validation");
+    throw std::runtime_error("Expected the save to reject: " + expected);
   }
 
   void checkBatch(ShadowlandsADTBackingStore const& backing, Bytes const& texture_edit,
@@ -243,10 +430,9 @@ namespace
       check(batch.files == immediate_files, "Deferred save wrote duplicate or different parts");
     }
 
-    options.chunks = {};
-    options.chunks[136] = editMask(Edit::Height);
-    auto const height_edit = canonicalEdit(backing, 136, false, false, true);
-    expectFailure(backing, height_edit, options, "requires native LOD and WDL sources");
+    auto const height_edit = canonicalSingleHeightEdit(backing.part(ShadowlandsADTPart::Root).bytes, 136, 0, 1.f);
+    height_edit.applyTo(options);
+    expectFailure(backing, height_edit.canonical, options, "requires native LOD and WDL sources");
     check(batch.files == immediate_files, "A failed tile modified other deferred files");
     ShadowlandsADTCodec::commitForeverSaveBatch(batch);
     check(published == immediate_files, "Batch commit changed the validated file set");
@@ -265,7 +451,7 @@ namespace
       checkObjectOnlySave(backing);
 
     options.chunks[0] = editMask(Edit::Texture, Edit::GroundEffectMapping);
-    auto const texture_edit = canonicalEdit(backing, 0, true, false, false);
+    auto const texture_edit = canonicalEdit(backing, 0, true, false);
     check(!saveNative(backing, texture_edit, options) && published.size() == 2,
           "Texture and selector edit staged unrelated files");
     check(published[0].first == backing.source.paths[part_index(root_part)]
@@ -287,24 +473,23 @@ namespace
     check(!saveNative(backing, texture_edit, options) && published.empty(),
           "Repeat save emitted already accepted content");
     options.chunks[0] = editMask(Edit::Effects);
-    auto const effect_edit = canonicalEdit(backing, 0, false, true, false);
+    auto const effect_edit = canonicalEdit(backing, 0, false, true);
     check(!saveNative(backing, effect_edit, options) && published.size() == 1
           && published[0].first == backing.source.paths[part_index(tex_part)],
           "Ground-effect metadata edit staged unrelated files");
     checkChangedOnly(backing.part(tex_part).bytes, published.front().second, 0);
 
     constexpr std::size_t height_cell = 136;
-    options.chunks = {};
-    options.chunks[height_cell] = editMask(Edit::Height);
-    auto const height_edit = canonicalEdit(backing, height_cell, false, false, true);
-    expectFailure(backing, height_edit, options, "requires native LOD and WDL sources");
+    auto const height_edit = canonicalSingleHeightEdit(backing.part(root_part).bytes, height_cell, 0, 1.f);
+    height_edit.applyTo(options);
+    expectFailure(backing, height_edit.canonical, options, "requires native LOD and WDL sources");
     if (!exact) return;
 
     options.prepare_horizon = [](auto const&, auto const&, bool, bool) -> ForeverSaveOptions::HorizonFiles
     {
       throw std::runtime_error("Fixture horizon unavailable");
     };
-    expectFailure(backing, height_edit, options, "Fixture horizon unavailable");
+    expectFailure(backing, height_edit.canonical, options, "Fixture horizon unavailable");
     options.prepare_horizon = [&](auto const& old, auto const& updated, bool heights, bool holes)
       -> ForeverSaveOptions::HorizonFiles
     {
@@ -312,7 +497,7 @@ namespace
             "Incorrect inputs passed to the horizon writer");
       return {{"azeroth.wdl", {18}}};
     };
-    check(saveNative(backing, height_edit, options) && published.size() == 3
+    check(saveNative(backing, height_edit.canonical, options) && published.size() == 3
           && published[0].first == "azeroth.wdl"
           && published[1].first == backing.source.paths[part_index(root_part)]
           && published[2].first == backing.source.paths[part_index(ShadowlandsADTPart::Lod)],
@@ -338,6 +523,103 @@ namespace
       }
     }
     return result;
+  }
+
+  void checkBrushBatch(ShadowlandsADTBackingStore const& backing, HeightBrush dry, HeightBrush wet,
+                      std::optional<HeightBrush> flooded = {}, std::optional<HeightBrush> coarse = {})
+  {
+    constexpr auto root_part = ShadowlandsADTPart::Root;
+    constexpr auto lod_part = ShadowlandsADTPart::Lod;
+    auto const& original_root = backing.part(root_part).bytes;
+    auto const& original_lod = backing.part(lod_part).bytes;
+    auto const valid = canonicalBrushEdit(original_root, dry);
+    ForeverSaveBatch batch;
+    batch.files = {{"already-staged.adt", {7, 42}}};
+    auto const earlier_tile = batch.files.front();
+    ForeverSaveOptions options;
+    options.batch = &batch;
+    valid.applyTo(options);
+    unsigned horizon_calls = 0;
+    options.prepare_horizon = [&](auto const& old, auto const& updated, bool heights, bool holes)
+      -> ForeverSaveOptions::HorizonFiles
+    {
+      check(old == original_root && heights && !holes,
+            "The brush stage gave the horizon the wrong terrain changes");
+      checkSavedHeights(old, updated, valid.heights);
+      ++horizon_calls;
+      return {{"azeroth.wdl", {18}}};
+    };
+    published.clear();
+    check(saveNative(backing, valid.canonical, options) && published.empty() && horizon_calls == 1,
+          "A valid dry brush stroke did not stage its terrain LOD and horizon");
+    check(batch.files.size() == 4 && batch.files[0] == earlier_tile
+          && batch.files[1] == ForeverSaveOptions::HorizonFiles::value_type{"azeroth.wdl", {18}}
+          && batch.files[2].first == backing.source.paths[part_index(root_part)]
+          && batch.files[3].first == backing.source.paths[part_index(lod_part)],
+          "A dry stroke staged files beyond ROOT, terrain LOD and horizon");
+    checkSavedHeights(original_root, batch.files[2].second, valid.heights);
+    check(batch.files[3].second != original_lod
+          && nonTerrainLod(batch.files[3].second) == nonTerrainLod(original_lod),
+          "The staged LOD retained stale terrain or changed native liquid/other data");
+    auto const staged_dry = batch.files;
+    check(saveNative(backing, valid.canonical, options) && batch.files == staged_dry
+          && published.empty() && horizon_calls == 2,
+          "Staging the same brush stroke twice produced different files or duplicated a path");
+
+    auto const reject_brush = [&](HeightBrush brush, char const* reason)
+    {
+      auto const invalid = canonicalBrushEdit(original_root, brush);
+      invalid.applyTo(options);
+      auto const message = expectFailure(backing, invalid.canonical, options, reason);
+      check(batch.files == staged_dry && published.empty() && horizon_calls == 2,
+            "A blocked brush damaged the staged dry terrain or reached horizon preparation");
+      return message;
+    };
+    reject_brush(wet, "Terrain edit intersects native liquid coverage or its shoreline buffer");
+    if (flooded)
+      reject_brush(*flooded, "Terrain edit in a dry native ocean patch reaches its liquid plane");
+    if (coarse)
+    {
+      auto const message = reject_brush(*coarse, "Terrain LOD changes would reach native liquid coverage or its shoreline buffer");
+      check(message.find("Intersected protected cells") != std::string::npos
+            && message.find("ROOT sample positions inside this projected triangle") != std::string::npos,
+            "A coarse-mesh refusal did not identify the intersected region and the changed samples");
+    }
+
+    ShadowlandsADTCodec::commitForeverSaveBatch(batch);
+    check(published == staged_dry, "Committing the staged brush changed the validated file set");
+    auto reopened = backing;
+    reopened.part(root_part).bytes = published[2].second;
+    reopened.part(lod_part).bytes = published[3].second;
+    ForeverSaveBatch repeated;
+    options.batch = &repeated;
+    valid.applyTo(options);
+    expectFailure(reopened, valid.canonical, options, "Invalid or stale Forever height edit");
+    check(repeated.files.empty() && horizon_calls == 2, "A stale height edit reached horizon or staging");
+    options.chunks = {};
+    options.heights = {};
+    published.clear();
+    check(!saveNative(reopened, valid.canonical, options) && repeated.files.empty()
+          && published.empty() && horizon_calls == 2,
+          "Reopening the saved split files did not make a repeated stroke save a no-op");
+
+    dry.delta *= 0.5f;
+    auto const& reopened_root = reopened.part(root_part).bytes;
+    auto const followup = canonicalBrushEdit(reopened_root, dry);
+    followup.applyTo(options);
+    options.prepare_horizon = [&](auto const& old, auto const& updated, bool heights, bool holes)
+      -> ForeverSaveOptions::HorizonFiles
+    {
+      check(old == reopened_root && heights && !holes,
+            "A second brush did not use the reopened terrain as its reference");
+      checkSavedHeights(old, updated, followup.heights);
+      return {{"azeroth.wdl", {19}}};
+    };
+    check(saveNative(reopened, followup.canonical, options) && repeated.files.size() == 3
+          && nonTerrainLod(repeated.files[2].second) == nonTerrainLod(original_lod)
+          && published.empty(),
+          "A second edit after reopening failed or disturbed the native liquid");
+    checkSavedHeights(reopened_root, repeated.files[1].second, followup.heights);
   }
 
   void checkUnrelatedLiquidSave(ShadowlandsADTBackingStore backing, Noggit::Tests::WetTileFixture const& fixture)
@@ -377,7 +659,7 @@ namespace
     check(layered != texture_cells.end(), "No editable native alpha layer in the wet fixture");
     auto const cell = static_cast<std::size_t>(layered - texture_cells.begin());
     options.chunks[cell] = editMask(Edit::Texture, Edit::GroundEffectMapping);
-    auto const paint = canonicalEdit(backing, cell, true, false, false);
+    auto const paint = canonicalEdit(backing, cell, true, false);
     check(!saveNative(backing, paint, options) && published.empty() && batch.files.size() == 2
        && batch.files[0].first == backing.source.paths[part_index(root_part)]
        && batch.files[1].first == backing.source.paths[part_index(tex_part)],
@@ -389,11 +671,10 @@ namespace
 
     auto const [dry_x, dry_y] = fixture.dry_cell;
     auto const height_cell = (dry_y / 8) * 16 + dry_x / 8;
-    options.chunks = {};
-    options.chunks[height_cell] = editMask(Edit::Height);
-    auto const height = canonicalEdit(backing, height_cell, false, false, true, 17 * (dry_y % 8) + 9 + dry_x % 8, 1.f);
+    auto const height = canonicalSingleHeightEdit(root, height_cell, 17 * (dry_y % 8) + 9 + dry_x % 8, 1.f);
+    height.applyTo(options);
     auto const preserved = batch.files;
-    expectFailure(backing, height, options, "Unverified Forever MH2O LiquidObject layout");
+    expectFailure(backing, height.canonical, options, "Unverified Forever MH2O LiquidObject layout");
     check(batch.files == preserved, "An unverified terrain edit disturbed earlier validated texture output");
   }
 
@@ -412,6 +693,7 @@ namespace
           && Terrain::find(lod_tables, Terrain::tag("MLLD"))
           && Terrain::find(lod_tables, Terrain::tag("MALP"))
           && Terrain::find(lod_tables, Terrain::tag("MASD")), "Missing native wet fixture chunks");
+    checkExactHeightEncoding(original_root, fixture.tile);
     auto const root_cells = mcnks(original_root);
     auto canonicalCenter = [&](ForeverSaveOptions& options, unsigned x, unsigned y, float delta)
     {
@@ -419,9 +701,9 @@ namespace
       MapChunkHeader header{};
       std::memcpy(&header, root_cells.at(ordinal).data(), sizeof(header));
       check(header.ix == x / 8 && header.iy == y / 8, "Unexpected wet fixture MCNK ordering");
-      options.chunks = {};
-      options.chunks[ordinal] = editMask(Edit::Height);
-      return canonicalEdit(backing, ordinal, false, false, true, 17 * (y % 8) + 9 + x % 8, delta);
+      auto edit = canonicalSingleHeightEdit(original_root, ordinal, 17 * (y % 8) + 9 + x % 8, delta);
+      edit.applyTo(options);
+      return edit;
     };
 
     ForeverSaveBatch batch;
@@ -448,23 +730,14 @@ namespace
     {
       auto const calls_before = horizon_calls;
       auto const dry_edit = canonicalCenter(options, x, y, delta);
-      check(saveNative(backing, dry_edit, options) && published.empty() && horizon_calls == calls_before + 1,
+      check(saveNative(backing, dry_edit.canonical, options) && published.empty() && horizon_calls == calls_before + 1,
             "Dry edit failed or published part of the wet tile before validation");
       check(batch.files.size() == 4 && batch.files[0] == prior[0]
           && batch.files[1] == ForeverSaveOptions::HorizonFiles::value_type{"azeroth.wdl", {18}}
           && batch.files[2].first == expected_root_path && batch.files[3].first == expected_lod_path,
             "Dry edit staged files beyond ROOT, terrain LOD, and the controlled horizon");
 
-      auto expected_root = original_root;
-      auto const dry_root = Terrain::parse(root_cells.at((y / 8) * 16 + x / 8).subspan(sizeof(MapChunkHeader)));
-      auto const* heights = Terrain::find(dry_root, Terrain::tag("MCVT"));
-      check(heights && heights->body.size() == 580, "Dry fixture cell lacks an authored height grid");
-      auto const sample = heights->body.data() + (17 * (y % 8) + 9 + x % 8) * sizeof(float);
-      float changed;
-      std::memcpy(&changed, sample, sizeof(changed));
-      changed += delta;
-      std::memcpy(expected_root.data() + (sample - original_root.data()), &changed, sizeof(changed));
-      check(batch.files[2].second == expected_root, "Dry edit changed unrelated ROOT data, including possible water");
+      check(batch.files[2].second == dry_edit.expected_root, "Dry edit changed unrelated ROOT data, including possible water");
       check(batch.files[3].second != original_lod
           && nonTerrainLod(batch.files[3].second) == nonTerrainLod(original_lod),
             "Dry edit changed native wet LOD data or failed to update terrain LOD");
@@ -479,15 +752,33 @@ namespace
     auto const dry_horizon_calls = horizon_calls;
     auto const [wet_x, wet_y] = fixture.water_cell;
     auto const wet_edit = canonicalCenter(options, wet_x, wet_y, fixture.water_edit);
-    expectFailure(backing, wet_edit, options, "Terrain edit intersects native liquid coverage or its shoreline buffer");
+    expectFailure(backing, wet_edit.canonical, options, "Terrain edit intersects native liquid coverage or its shoreline buffer");
     if (fixture.tile == "32_26")
     {
       auto const flooded_edit = canonicalCenter(options, 17, 33, -4.f);
-      expectFailure(backing, flooded_edit, options, "Terrain edit in a dry native ocean patch reaches its liquid plane at cell");
+      expectFailure(backing, flooded_edit.canonical, options, "Terrain edit in a dry native ocean patch reaches its liquid plane at cell");
     }
     check(published.empty() && batch.files == after_dry && horizon_calls == dry_horizon_calls,
           "An unsupported liquid edit touched earlier staged files or the horizon");
     checkUnrelatedLiquidSave(backing, fixture);
+    if (fixture.tile == "32_26")
+    {
+      // The wide rise is above the ocean fringe, while the inland dab at
+      // (31.5,65.5) moves a coarse face that actually reaches protected water.
+      checkBrushBatch(backing, {22.5f, 46.5f, 5.f, 10.f}, {17.5f, 33.5f, 0.75f, 0.5f},
+                      HeightBrush{17.5f, 34.5f, 0.8f, -8.f}, HeightBrush{31.5f, 65.5f, 2.5f, 1.f});
+      checkBrushBatch(backing, {17.5f, 35.5f, 1.25f, 0.75f}, {17.5f, 33.5f, 0.75f, 0.5f});
+      // This stroke changes vertex zero and its three seam copies. Verified
+      // protected cells share the target MCNK without intersecting the stroke.
+      checkBrushBatch(backing, {112.f, 32.f, 0.25f, 0.125f}, {17.5f, 33.5f, 0.75f, 0.5f});
+    }
+    else
+    {
+      auto const radius = fixture.tile == "31_26" ? 1.25f : 2.5f;
+      auto const delta = fixture.tile == "31_30" ? -1.f : 1.f;
+      checkBrushBatch(backing, {dry_x + 0.5f, dry_y + 0.5f, radius, delta},
+                              {wet_x + 0.5f, wet_y + 0.5f, 0.75f, fixture.water_edit});
+    }
   }
 }
 
@@ -502,7 +793,7 @@ int verifyNativeSave(int count, char** args)
       std::cout << "Forever wet tile save integration passed on exact 71037 assets for Azeroth " << fixture.displayName() << '\n';
       return 0;
     }
-    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or forever_save --forever-wet directory [31_26|31_27|31_30|32_26]");
+    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or forever_save --forever-wet directory [31_26|31_27|31_30|32_26|33_49]");
     checkNativeSave(nativeFixture({}), false);
     if (count == 2)
       checkNativeSave(nativeFixture(args[1]), true);

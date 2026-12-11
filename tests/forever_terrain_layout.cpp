@@ -51,6 +51,13 @@ namespace
     return selected->body;
   }
 
+  float heightAt(ByteView heights, unsigned index)
+  {
+    float value;
+    std::memcpy(&value, heights.data() + index * sizeof(value), sizeof(value));
+    return value;
+  }
+
   void checkOffset(ByteView root, std::uint32_t offset, std::uint32_t kind)
   {
     check(offset >= sizeof(MapChunkHeader) + 8 && offset <= root.size(), "ROOT offset outside chunk");
@@ -99,11 +106,28 @@ namespace
     Terrain::appendPart(canonical, tag("MCSE"), Bytes(28, 45));
 
     check(Terrain::rewriteRoot(native, canonical, 0, 0) == native, "No-edit ROOT is not byte-identical");
-    auto const heights = Terrain::rewriteRoot(native, canonical, mask(Edit::Height), 0);
-    check(rootPart(heights, tag("MCVT"))[0] == 90 && readHeader(heights).ypos == 19.f,
-          "Height edit did not serialize samples and base");
+    std::array const targets{Noggit::Formats::ADT::ForeverHeightEdit{0, 12.f, 19.f}};
+    auto const heights = Terrain::rewriteRoot(native, canonical, mask(Edit::Height), 0, targets);
+    auto const updated_heights = rootPart(heights, tag("MCVT"));
+    check(heightAt(updated_heights, 0) == 7.f && readHeader(heights).ypos == original.ypos
+          && std::ranges::equal(updated_heights.subspan(4), rootPart(native, tag("MCVT")).subspan(4)),
+          "Height edit did not retain the original base and untouched offsets");
     check(std::ranges::equal(rootPart(heights, tag("MCNR")), normals), "Unedited normals changed");
     check(std::ranges::equal(rootPart(heights, tag("MCCV")), colors), "Unedited MCCV changed");
+    float const tiny = std::nextafter(12.f, 13.f);
+    std::array const tiny_target{Noggit::Formats::ADT::ForeverHeightEdit{0, 12.f, tiny}};
+    auto const tiny_edit = Terrain::rewriteRoot(native, canonical, mask(Edit::Height), 0, tiny_target);
+    check(readHeader(tiny_edit).ypos + heightAt(rootPart(tiny_edit, tag("MCVT")), 0) == tiny,
+          "An intentional one-ULP height change was not serialized exactly.");
+
+    std::array const stale_target{Noggit::Formats::ADT::ForeverHeightEdit{0, 13.f, 19.f}};
+    bool stale_refused = false;
+    try { (void)Terrain::rewriteRoot(native, canonical, mask(Edit::Height), 0, stale_target); }
+    catch (std::runtime_error const& error)
+    {
+      stale_refused = std::string_view(error.what()).find("stale Forever height edit") != std::string_view::npos;
+    }
+    check(stale_refused, "A stale edit baseline could overwrite current native data.");
 
     auto const output = Terrain::rewriteRoot(native, canonical,
       mask(Edit::Normals, Edit::Color, Edit::Shadow, Edit::Flags, Edit::GroundEffectMapping),
@@ -131,6 +155,39 @@ namespace
     auto const stencil = readHeader(Terrain::rewriteRoot(native, canonical, mask(Edit::GroundEffectStencil), 0));
     check(stencil.doodadMapping[1] == 0x5555 && stencil.doodadStencil[2] == 0xAA,
           "Ground-effect exclusion changed selectors");
+  }
+
+  void exactHeightRebase()
+  {
+    MapChunkHeader original{};
+    original.ypos = 12.f;
+    auto native = withHeader(original);
+    std::array<float, 145> relative{};
+    relative[1] = -12.f;
+    relative[2] = -14.f;
+    relative[3] = 5.25f;
+    Terrain::appendPart(native, tag("MCVT"), raw(relative));
+    Terrain::appendPart(native, tag("MCSE"), {});
+    auto const canonical = withHeader(original);
+    std::array const targets{Noggit::Formats::ADT::ForeverHeightEdit{0, 12.f, 1.e-8f}};
+    auto const updated = Terrain::rewriteRoot(native, canonical, mask(Edit::Height), 0, targets);
+    auto const base = readHeader(updated).ypos;
+    auto const heights = rootPart(updated, tag("MCVT"));
+    check(base == 0.f && base + heightAt(heights, 0) == targets[0].after,
+          "An exact target that did not fit the original base was rounded or lost.");
+    for (unsigned i = 1; i < relative.size(); ++i)
+      check(std::bit_cast<std::uint32_t>(base + heightAt(heights, i))
+         == std::bit_cast<std::uint32_t>(original.ypos + relative[i]),
+            "Rebasing moved an untouched absolute height.");
+
+    Terrain::appendPart(native, tag("MZZZ"), Bytes{1});
+    bool refused = false;
+    try { (void)Terrain::rewriteRoot(native, canonical, mask(Edit::Height), 0, targets); }
+    catch (std::runtime_error const& error)
+    {
+      refused = std::string_view(error.what()).find("cannot be safely rebased") != std::string_view::npos;
+    }
+    check(refused, "An unverified native payload was accepted for a height base change.");
   }
 
   Bytes makeTextures(auto const& layers, ByteView alpha, bool unknown = false)
@@ -220,16 +277,15 @@ namespace
       auto const normals = rootPart(chunk.body, tag("MCNR"));
       auto const colors = rootPart(chunk.body, tag("MCCV"));
       auto const stock_heights = rootPart(chunk.body, tag("MCVT"));
-      auto heights = Bytes(stock_heights.begin(), stock_heights.end());
-      heights[10] ^= std::uint8_t{1};
-      Terrain::appendPart(canonical, tag("MCVT"), heights);
       Terrain::appendPart(canonical, tag("MCNR"), normals.first(435));
       Terrain::append(canonical, Bytes(13, 0));
       auto new_colors = Bytes(colors.begin(), colors.end());
       new_colors[0] ^= std::uint8_t{1};
       new_colors[3] = 0;
       Terrain::appendPart(canonical, tag("MCCV"), new_colors);
-      auto const output = Terrain::rewriteRoot(chunk.body, canonical, mask(Edit::Height, Edit::Normals, Edit::Color), 0);
+      auto const before = readHeader(chunk.body).ypos + heightAt(stock_heights, 2);
+      std::array const targets{Noggit::Formats::ADT::ForeverHeightEdit{2, before, before + 0.5f}};
+      auto const output = Terrain::rewriteRoot(chunk.body, canonical, mask(Edit::Height, Edit::Normals, Edit::Color), 0, targets);
       check(chunk.body.size() == output.size() && std::ranges::equal(rootPart(output, tag("MCNR")), normals),
             "Exact-reference MCNR tail or ROOT chunk size changed");
       checkOffset(output, readHeader(output).ofsSndEmitters, tag("MCSE"));
@@ -259,6 +315,7 @@ namespace
 int main(int argc, char** argv)
 {
   rootChanges();
+  exactHeightRebase();
   textureChanges();
   if (argc == 2)
     nativeFixture(argv[1]);

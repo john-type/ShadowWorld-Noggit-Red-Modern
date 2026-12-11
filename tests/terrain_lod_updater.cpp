@@ -1,6 +1,7 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
 #include <noggit/formats/adt/ForeverLiquidFootprint.hpp>
+#include <noggit/formats/adt/ForeverTerrainDiagnostic.hpp>
 #include "ForeverWetFixtures.hpp"
 #include <algorithm>
 #include <cmath>
@@ -12,6 +13,7 @@
 #include <array>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 
@@ -129,6 +131,37 @@ namespace
             putf(b, 92 + (cy * 16 + cx) * 724 + 128 + 8 + v * 4, noise);
           }
     return b;
+  }
+  void replay_snapshot_tests()
+  {
+    namespace Diagnostic = Noggit::Formats::ADT::ForeverTerrainDiagnostic;
+    auto const original = root(true);
+    auto const native_lod = lod(true);
+    auto expected = original;
+    constexpr auto edited_chunk = 12 + 72 + (4 * 16 + 2) * 724 + 8;
+    putf(expected, edited_chunk + 112, 0.5f);
+    putf(expected, edited_chunk + 128 + 8 + 27 * 4, -0.25f);
+    auto const capture = Diagnostic::snapshot(original, native_lod, expected);
+    constexpr auto edit = "base 2 4 00000000 3f000000\nroot 2 4 27 00000000 be800000\n";
+    require(capture.find(std::string(edit) + "end\n") != std::string::npos,
+            "Capture lost encoded base or relative heights.");
+    std::istringstream good(capture);
+    require(Diagnostic::replay(original, native_lod, good) == expected,
+            "Replay did not reproduce the exact edited heights.");
+    auto rebase = original;
+    putf(rebase, edited_chunk + 112, 0.5f);
+    for (unsigned i = 0; i < 145; ++i)
+      putf(rebase, edited_chunk + 128 + 8 + i * 4, i == 27 ? -0.25f : -0.5f);
+    auto const rebase_capture = Diagnostic::snapshot(original, native_lod, rebase);
+    require(rebase_capture.find("Absolute height changes: 1\n# Relative samples changed without changing height: 144\n"
+                                "# Changed chunk bases: 1\n") != std::string::npos,
+            "Diagnostic counts confused absolute edits and encoding-only changes.");
+    auto const input = capture.substr(0, capture.find("base 2 4 "));
+    for (auto const& invalid : {input + edit, input + edit + edit + "end\n",
+                                input + "root 2 4 27 00000001 3e800000\nend\n",
+                                input + "root 2 4 27 00000000 7fc00000\nend\n"})
+      rejects([&] { std::istringstream stream(invalid); (void)Diagnostic::replay(original, native_lod, stream); });
+    rejects([&] { std::istringstream stream(capture); (void)Diagnostic::replay(original, lod(false), stream); });
   }
   void reference_tests()
   {
@@ -405,6 +438,11 @@ namespace
     require(TerrainLodUpdater::update(before, original, before, nullptr, false, true) == original,
             "Native no-edit export changed authored samples or topology.");
     constexpr std::size_t first_mcvt = 92 + 128 + 8;
+    auto small_edit = before;
+    putf(small_edit, first_mcvt + 9 * 4, std::nextafter(height(1, 1), 5.0f));
+    auto const small_result = TerrainLodUpdater::update(before, original, small_edit, nullptr, false, true);
+    require(get(small_result, height_offset + center * 4) == get(small_edit, first_mcvt + 9 * 4),
+            "A one-ULP native ROOT edit was discarded in MLVH.");
     putf(after, first_mcvt + 9 * 4, height(1, 1) + 15.0f);
     auto const result = TerrainLodUpdater::update(before, original, after, nullptr, false, true);
     auto const old_chunks = bodies(original), new_chunks = bodies(result);
@@ -503,6 +541,107 @@ namespace
     auto const sample = fixtureCellCenter(before, x, y);
     putf(before, sample.offset, fixtureFloat(before, sample.offset) + delta);
     return before;
+  }
+
+  enum class FixtureBrush { Sculpt, Flatten, Blur };
+
+  struct BrushStroke
+  {
+    float x;
+    float y;
+    float radius; // Native terrain cells; each spans TILESIZE / 128 world yards.
+    float strength;
+    FixtureBrush tool = FixtureBrush::Sculpt;
+    float target = 0; // Horizontal plane used by Flatten.
+  };
+
+  constexpr std::size_t native_grid_vertices = 129 * 129 + 128 * 128;
+
+  std::size_t brushLodIndex(unsigned x, unsigned y, TerrainLodLayout layout)
+  {
+    auto const transform = static_cast<unsigned>(layout);
+    if (transform & 1) { x = 256 - x; y = 256 - y; }
+    if (transform & 2) std::swap(x, y);
+    if (x & 1) return 129 * 129 + (y / 2) * 128 + x / 2;
+    return (y / 2) * 129 + x / 2;
+  }
+
+  struct BrushPatch
+  {
+    Bytes root;
+    std::vector<bool> touched = std::vector<bool>(native_grid_vertices);
+    std::size_t copied_vertices = 0;
+  };
+
+  BrushPatch applyBrush(Bytes const& source, BrushStroke stroke, TerrainLodLayout layout)
+  {
+    // Sculpt and horizontal Flatten use the native linear falloff with an
+    // inner radius of zero. Blur uses a snapshot-weighted equivalent over
+    // the same terrain grid so it does not depend on editor traversal order.
+    struct Vertex { std::size_t offset; unsigned x, y; float base, height; };
+    std::vector<Vertex> affected;
+    std::vector<float> originals(native_grid_vertices);
+    for (auto const& chunk : fixtureChunks(source, 0, source.size()))
+    {
+      if (chunk.tag != "MCNK") continue;
+      require(chunk.size >= 128, "Incomplete brush fixture MCNK.");
+      auto const cx = get(source, chunk.body + 4) * 16;
+      auto const cy = get(source, chunk.body + 8) * 16;
+      auto const base = fixtureFloat(source, chunk.body + 112);
+      for (auto const& part : fixtureChunks(source, chunk.body + 128, chunk.body + chunk.size))
+      {
+        if (part.tag != "MCVT") continue;
+        require(part.size == 145 * 4, "Incomplete brush fixture MCVT.");
+        for (unsigned row = 0, vertex = 0; row < 17; ++row)
+          for (unsigned column = 0; column < (row % 2 ? 8 : 9); ++column, ++vertex)
+          {
+            auto const x = cx + 2 * column + row % 2;
+            auto const y = cy + row;
+            auto const offset = part.body + vertex * 4;
+            auto const height = base + fixtureFloat(source, offset);
+            originals[brushLodIndex(x, y, layout)] = height;
+            if (std::hypot(x * 0.5f - stroke.x, y * 0.5f - stroke.y) < stroke.radius)
+              affected.push_back({offset, x, y, base, height});
+          }
+      }
+    }
+
+    auto const blur_target = [&](Vertex const& vertex)
+    {
+      auto const radius = static_cast<int>(std::ceil(2 * stroke.radius));
+      auto const vx = static_cast<int>(vertex.x), vy = static_cast<int>(vertex.y);
+      auto const min_x = std::max(vx - radius, 0), max_x = std::min(vx + radius, 256);
+      float sum = 0, weights = 0;
+      for (int y = std::max(vy - radius, 0); y <= std::min(vy + radius, 256); ++y)
+        for (int x = min_x + ((min_x ^ y) & 1); x <= max_x; x += 2)
+        {
+          auto const weight = 1.f - std::hypot((x - vx) * 0.5f, (y - vy) * 0.5f) / stroke.radius;
+          if (weight <= 0.f) continue;
+          sum += originals[brushLodIndex(x, y, layout)] * weight;
+          weights += weight;
+        }
+      return sum / weights;
+    };
+    BrushPatch output{source};
+    for (auto const& vertex : affected)
+    {
+      auto const distance = std::hypot(vertex.x * 0.5f - stroke.x, vertex.y * 0.5f - stroke.y);
+      auto const amount = stroke.strength * (1.f - distance / stroke.radius);
+      float height = vertex.height + amount;
+      if (stroke.tool != FixtureBrush::Sculpt)
+      {
+        auto const target = stroke.tool == FixtureBrush::Blur ? blur_target(vertex) : stroke.target;
+        height = vertex.height * (1.f - amount) + target * amount;
+      }
+      auto const relative = height - vertex.base;
+      if (vertex.base + relative == vertex.height) continue;
+      putf(output.root, vertex.offset, relative);
+      output.touched[brushLodIndex(vertex.x, vertex.y, layout)] = true;
+      ++output.copied_vertices;
+    }
+    require(std::count(output.touched.begin(), output.touched.end(), true) > 1,
+            "The brush fixture must change multiple physical terrain vertices.");
+    return output;
   }
 
   void native_liquid_apron_tests()
@@ -659,6 +798,96 @@ namespace
     checkTerrainRefusal(native_root, native_lod, adjustFixtureCenter(native_root, x, y, delta), reason);
   }
 
+  Bytes checkBrushSave(Bytes const& native_root, Bytes const& native_lod, BrushPatch const& brush)
+  {
+    auto const result = TerrainLodUpdater::update(native_root, native_lod, brush.root, nullptr, false, true);
+    require(result != native_lod, "A multi-vertex dry brush did not update terrain LOD.");
+    require(nonTerrainLod(result) == nonTerrainLod(native_lod), "A dry brush changed native liquid or opaque bytes.");
+    auto const before = body_offset(native_lod, "MLVH"), after = body_offset(result, "MLVH");
+    for (std::size_t index = 0; index < native_grid_vertices; ++index)
+      require(brush.touched[index] || get(native_lod, before + index * 4) == get(result, after + index * 4),
+              "The brush changed an untouched native LOD grid sample.");
+    check_bounds(result);
+    return result;
+  }
+
+  void checkBrushStrokes(Bytes const& native_root, Bytes const& native_lod, std::string_view tile)
+  {
+    auto const inspection = TerrainLodUpdater::inspectReference(native_root, native_lod);
+    require(inspection.usable && inspection.unique_layout.has_value(), "Brush fixture orientation is uncertain.");
+    auto const layout = *inspection.unique_layout;
+    auto const accept = [&](BrushStroke stroke)
+    {
+      checkBrushSave(native_root, native_lod, applyBrush(native_root, stroke, layout));
+    };
+    auto const refuse = [&](BrushStroke stroke, std::string_view reason)
+    {
+      auto const patched = applyBrush(native_root, stroke, layout);
+      checkTerrainRefusal(native_root, native_lod, patched.root, reason);
+    };
+    constexpr std::string_view shoreline = "Terrain edit intersects native liquid coverage or its shoreline buffer";
+    constexpr std::string_view apron = "Terrain edit reaches the shared border of a native liquid tile";
+    if (tile == "32_26")
+    {
+      // Five vertices beside the ocean were rejected even though the
+      // affected far-LOD surface stays above the verified dry ocean halo.
+      accept({17.5f, 34.5f, 0.8f, 0.3f});
+      // A boundary-only contact also used to reject this larger brush.
+      accept({17.5f, 35.5f, 1.25f, 0.75f});
+      accept({22.5f, 46.5f, 5.f, 2.f});
+      accept({22.5f, 46.5f, 5.f, 10.f});
+      refuse({22.5f, 46.5f, 5.f, -25.f}, "Terrain LOD changes in a dry native ocean patch reach its liquid plane.");
+      refuse({17.5f, 33.5f, 0.75f, 0.5f}, shoreline);
+      refuse({1.f, 80.f, 1.25f, 1.f}, apron);
+
+      constexpr BrushStroke cross_chunks{32.f, 88.f, 8.f, -3.f};
+      auto const first = applyBrush(native_root, cross_chunks, layout);
+      require(first.copied_vertices > static_cast<std::size_t>(std::count(first.touched.begin(), first.touched.end(), true)),
+              "The wide brush did not test duplicated vertices shared by MCNKs.");
+      auto const first_save = checkBrushSave(native_root, native_lod, first);
+      require(TerrainLodUpdater::update(first.root, first_save, first.root, nullptr, false, true) == first_save,
+              "Reopening after a wide brush changed the saved bytes without an edit.");
+      auto const second = applyBrush(first.root, cross_chunks, layout);
+      auto const second_save = checkBrushSave(first.root, first_save, second);
+      auto const undo = TerrainLodUpdater::update(second.root, second_save, first.root, nullptr, false, true);
+      auto const saved_samples = body_offset(first_save, "MLVH"), undone_samples = body_offset(undo, "MLVH");
+      require(std::equal(first_save.begin() + saved_samples, first_save.begin() + saved_samples + native_grid_vertices * 4,
+                         undo.begin() + undone_samples)
+           && nonTerrainLod(undo) == nonTerrainLod(native_lod),
+              "Undo failed to restore the previous grid or preserve native liquid bytes.");
+    }
+    else if (tile == "31_27")
+    {
+      accept({28.5f, 67.5f, 4.25f, -1.f});
+      accept({28.5f, 67.5f, 3.5f, 0.55f, FixtureBrush::Flatten, 34.f});
+      accept({28.5f, 67.5f, 4.5f, 0.6f, FixtureBrush::Blur});
+      auto drag = applyBrush(native_root, {29.5f, 67.5f, 2.25f, 0.35f}, layout);
+      for (auto const x : {31.f, 32.5f})
+      {
+        auto next = applyBrush(drag.root, {x, 68.5f, 2.25f, 0.35f}, layout);
+        for (std::size_t i = 0; i < native_grid_vertices; ++i)
+          drag.touched[i] = drag.touched[i] || next.touched[i];
+        drag.root.swap(next.root);
+      }
+      checkBrushSave(native_root, native_lod, drag);
+      refuse({109.5f, 26.5f, 1.1f, 2.f}, shoreline);
+      refuse({117.5f, 44.5f, 1.1f, -1.f}, shoreline);
+    }
+    else if (tile == "31_30")
+    {
+      accept({94.5f, 60.5f, 1.25f, 1.f});
+      accept({94.5f, 60.5f, 2.5f, -1.f}); // Coarse-LOD corner contact only.
+      refuse({94.5f, 60.5f, 4.5f, 2.f}, shoreline);
+    }
+    else if (tile == "33_49")
+    {
+      accept({20.5f, 70.5f, 4.f, 1.f});
+      accept({106.5f, 82.5f, 3.f, 1.f}); // Dry beside the sloping river.
+      refuse({117.5f, 65.5f, 1.25f, 1.f}, shoreline);
+      refuse({117.5f, 65.5f, 1.25f, -1.f}, shoreline);
+    }
+  }
+
   std::uint8_t fixtureRleValue(Bytes const& bytes, std::size_t cursor, std::size_t length, std::size_t index)
   {
     auto const end = cursor + length;
@@ -717,6 +946,7 @@ namespace
 
     checkWetFixtureDryEdit(native_root, native_lod, x, y, 0.25f);
     checkWetFixtureDryEdit(native_root, native_lod, x, y, -0.25f);
+    checkWetFixtureDryEdit(native_root, native_lod, x, y, 0.000005f);
     checkWetFixtureRefusal(native_root, native_lod, x, y, -4.f,
                             "Terrain edit in a dry native ocean patch reaches its liquid plane at cell");
     checkWetFixtureRefusal(native_root, native_lod, x, y - 1, 0.25f);
@@ -734,10 +964,13 @@ namespace
     auto outer_vertex_edit = native_root;
     auto const southeast_corner = fixtureCellCenter(native_root, x + 1, y + 1).offset - 36;
     putf(outer_vertex_edit, southeast_corner, fixtureFloat(native_root, southeast_corner) + 1.f);
-    checkTerrainRefusal(native_root, native_lod, outer_vertex_edit,
-                        "Terrain LOD changes would reach native liquid coverage or its shoreline buffer.");
-    checkWetFixtureRefusal(native_root, native_lod, x, y, 10.f,
-                           "Terrain LOD changes would reach native liquid coverage or its shoreline buffer.");
+    auto const outer = TerrainLodUpdater::update(native_root, native_lod, outer_vertex_edit, nullptr, false, true);
+    require(outer != native_lod && nonTerrainLod(outer) == nonTerrainLod(native_lod),
+            "The above-plane corner edit did not preserve native liquid bytes.");
+    auto const raised = TerrainLodUpdater::update(native_root, native_lod,
+                                                  adjustFixtureCenter(native_root, x, y, 10.f), nullptr, false, true);
+    require(raised != native_lod && nonTerrainLod(raised) == nonTerrainLod(native_lod),
+            "A raised dry ocean vertex changed native liquid after refining its coarse terrain.");
   }
 
   void synthetic_wet_terrain_test()
@@ -790,6 +1023,11 @@ namespace
     auto const wet_lod = wet_mesh(4);
     checkWetFixtureDryEdit(wet_root, wet_lod, 9, 9);
     checkWetFixtureRefusal(wet_root, wet_lod, wet_x, wet_y, 1.f);
+    constexpr auto layout = TerrainLodLayout::YOuterZeroCorner;
+    checkBrushSave(wet_root, wet_lod, applyBrush(wet_root, {9.5f, 9.5f, 2.f, 1.f}, layout));
+    auto const edge_brush = applyBrush(wet_root, {95.5f, 96.5f, 1.1f, 1.f}, layout);
+    checkTerrainRefusal(wet_root, wet_lod, edge_brush.root,
+                        "Terrain edit intersects native liquid coverage or its shoreline buffer");
     // A dry near-field cell can still refine a far-LOD triangle spanning
     // water. The large edit forces refinement of its coarse 32x32 cell.
     checkWetFixtureRefusal(wet_root, wet_mesh(32), 110, 110, 4096.f,
@@ -811,6 +1049,7 @@ namespace
             "The native wet LOD must guard edits along a neighboring tile's shared border.");
     require(TerrainLodUpdater::update(native_root, native_lod, native_root, nullptr, false, true) == native_lod,
             "No-edit wet-tile save changed native LOD bytes.");
+    checkBrushStrokes(native_root, native_lod, fixture.tile);
     auto const [dry_x, dry_y] = fixture.dry_cell;
     require(!fixtureWater(native_root, dry_x, dry_y) && !fixtureWater(native_root, dry_x + 1, dry_y),
             "The dry fixture cells contain authored water.");
@@ -1221,6 +1460,18 @@ int main(int argc, char** argv)
 {
   try
   {
+    if (argc > 1 && std::string_view{argv[1]} == "--replay-snapshot")
+    {
+      require(argc == 5, "Usage: terrain_lod_updater --replay-snapshot ROOT LOD SNAPSHOT");
+      auto const original = read(argv[2]), native_lod = read(argv[3]);
+      std::ifstream snapshot(argv[4]);
+      require(bool(snapshot), "Cannot open Forever terrain snapshot.");
+      auto const edited = Noggit::Formats::ADT::ForeverTerrainDiagnostic::replay(original, native_lod, snapshot);
+      std::string diagnostics;
+      (void)TerrainLodUpdater::update(original, native_lod, edited, &diagnostics, false, true);
+      std::cout << "PASS: the captured height edit satisfies Forever terrain LOD validation. " << diagnostics << '\n';
+      return 0;
+    }
     if ((argc == 3 || argc == 4) && std::string_view{argv[1]} == "--forever-wet")
     {
       auto const& fixture = Noggit::Tests::wetTileFixture(argc == 4 ? argv[3] : "31_27");
@@ -1228,6 +1479,7 @@ int main(int argc, char** argv)
       std::cout << "PASS: stock Forever 71037 Azeroth " << fixture.displayName() << " wet-tile terrain preservation.\n";
       return 0;
     }
+    replay_snapshot_tests();
     reference_tests();
     for (int layout = 0; layout < 4; ++layout)
     {

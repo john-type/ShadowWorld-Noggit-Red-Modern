@@ -702,7 +702,21 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
         auto const flags = mChunks[y][x]->saveEditFlags();
         auto& edits = forever_save.chunks[y * 16 + x];
         auto mark = [&](Edit edit) { edits |= static_cast<std::uint16_t>(edit); };
-        if (flags & VERTEX) mark(Edit::Height);
+        if (flags & VERTEX)
+        {
+          auto const* baseline = mChunks[y][x]->savedHeights();
+          if (!baseline)
+            return reportSaveFailure(world, "Missing the saved height baseline for terrain chunk "
+                                     + std::to_string(x) + "," + std::to_string(y) + ".");
+          auto& heights = forever_save.heights[y * 16 + x];
+          for (unsigned vertex = 0; vertex < baseline->size(); ++vertex)
+          {
+            auto const before = (*baseline)[vertex];
+            auto const after = mChunks[y][x]->mVertices[vertex].y;
+            if (before != after) heights.push_back({vertex, before, after});
+          }
+          if (!heights.empty()) mark(Edit::Height);
+        }
         if (flags & NORMALS) mark(Edit::Normals);
         if (flags & MCCV) mark(Edit::Color);
         if (flags & HOLES) mark(Edit::Holes);

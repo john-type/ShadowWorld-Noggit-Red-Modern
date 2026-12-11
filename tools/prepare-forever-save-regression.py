@@ -58,6 +58,8 @@ namespace Noggit::Formats::ADT
 MOCK_SAVE = r"""
     ForeverSaveOptions::HorizonFiles published;
     void save_parts(ForeverSaveOptions::HorizonFiles const& parts) { published = parts; }
+    void capture_forever_terrain_failure(std::string const&, std::vector<std::uint8_t> const&,
+      std::vector<std::uint8_t> const&, std::vector<std::uint8_t> const&, bool) {}
     auto& Log = std::clog;
     bool prepare_lod_for_save(ShadowlandsADTBackingStore const&,
       std::vector<std::uint8_t> const&, std::vector<std::uint8_t>&,

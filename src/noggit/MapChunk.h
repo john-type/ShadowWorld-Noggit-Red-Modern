@@ -265,6 +265,7 @@ public:
 
   void registerChunkUpdate(unsigned flags);
   void captureSavedHeights();
+  [[nodiscard]] std::array<float, mapbufsize> const* savedHeights() const { return _saved_heights.get(); }
   bool hasUnsavedHeightChange() const;
   unsigned saveEditFlags() const;
   bool recordedSaveEdits() const;

@@ -7,10 +7,14 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <bitset>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <string>
 
 namespace Noggit::Formats::ADT::ForeverTerrain
 {
@@ -152,9 +156,81 @@ namespace Noggit::Formats::ADT::ForeverTerrain
       }
   }
 
-  inline Bytes rewriteRoot(ByteView native_bytes, ByteView canonical, std::uint16_t mask,
-                           std::uint64_t affected_mapping_cells)
+  inline Bytes mergeHeightBytes(MapChunkHeader& native, std::vector<Subchunk> const& parts,
+                                std::span<ForeverHeightEdit const> edits)
   {
+    constexpr unsigned vertex_count = 145;
+    auto const* heights = find(parts, tag("MCVT"));
+    if (!heights || heights->body.size() != vertex_count * sizeof(float) || !std::isfinite(native.ypos))
+      throw std::runtime_error("The native Forever ROOT has an invalid heightmap or height base.");
+
+    std::array<float, vertex_count> relative{}, desired{};
+    std::memcpy(relative.data(), heights->body.data(), heights->body.size());
+    for (unsigned i = 0; i < vertex_count; ++i)
+    {
+      desired[i] = native.ypos + relative[i];
+      if (!std::isfinite(desired[i]))
+        throw std::runtime_error("The native Forever ROOT heightmap contains a non-finite sample.");
+    }
+
+    auto same = [](float a, float b) { return std::bit_cast<std::uint32_t>(a) == std::bit_cast<std::uint32_t>(b); };
+    auto const chunk = std::to_string(native.ix) + "," + std::to_string(native.iy);
+    std::bitset<vertex_count> touched;
+    bool needs_rebase = false;
+    for (auto const& edit : edits)
+    {
+      if (edit.vertex >= vertex_count || touched.test(edit.vertex) || !std::isfinite(edit.after)
+          || !same(desired[edit.vertex], edit.before) || edit.before == edit.after)
+        throw std::runtime_error("Invalid or stale Forever height edit at chunk " + chunk
+                                 + " sample " + std::to_string(edit.vertex) + ".");
+      touched.set(edit.vertex);
+      desired[edit.vertex] = edit.after;
+
+      // A rounded offset can sit on either side of a float rounding interval.
+      // Consider its neighbors, but accept only the exact authored absolute height.
+      constexpr double limit = std::numeric_limits<float>::max();
+      auto const offset = static_cast<float>(std::clamp(double(edit.after) - native.ypos, -limit, limit));
+      auto const test_offset = [&](float candidate) {
+        if (!std::isfinite(candidate) || !same(native.ypos + candidate, edit.after)) return false;
+        relative[edit.vertex] = candidate;
+        return true;
+      };
+      constexpr float infinity = std::numeric_limits<float>::infinity();
+      if (!test_offset(offset) && !test_offset(std::nextafter(offset, -infinity))
+                               && !test_offset(std::nextafter(offset, infinity)))
+        needs_rebase = true;
+    }
+
+    if (needs_rebase)
+    {
+      // A base change is only verified for the standard Forever ROOT parts.
+      // Preserve the original layout if the chunk has opaque or spatial data.
+      auto const safe = [](Subchunk const& part) {
+        return part.kind == tag("MCVT") || part.kind == tag("MCNR") || part.kind == tag("MCCV")
+            || part.kind == tag("MCSH") || (part.kind == tag("MCSE") && part.body.empty());
+      };
+      if (native.nSndEmitters || native.sizeLiquid > 8 || !std::all_of(parts.begin(), parts.end(), safe))
+        throw std::runtime_error("Forever terrain chunk " + chunk + " cannot represent an exact height change with its "
+                                 "native base and has data that cannot be safely rebased.");
+      // Negative zero round-trips both signs of zero as well as finite heights.
+      native.ypos = -0.0f;
+      relative = desired;
+    }
+    for (unsigned i = 0; i < vertex_count; ++i)
+      if (!same(native.ypos + relative[i], desired[i]))
+        throw std::runtime_error("Cannot preserve exact Forever ROOT heights at chunk " + chunk
+                                 + " sample " + std::to_string(i) + ".");
+
+    Bytes merged(heights->body.size());
+    std::memcpy(merged.data(), relative.data(), merged.size());
+    return merged;
+  }
+
+  inline Bytes rewriteRoot(ByteView native_bytes, ByteView canonical, std::uint16_t mask,
+                           std::uint64_t affected_mapping_cells, std::span<ForeverHeightEdit const> height_edits = {})
+  {
+    if (edited(mask, ForeverChunkEdit::Height) == height_edits.empty())
+      throw std::runtime_error("Forever ROOT requires exact saved and edited heights for each changed vertex.");
     if (!writesRoot(mask))
       return {native_bytes.begin(), native_bytes.end()};
     static_assert(sizeof(MapChunkHeader) == 128);
@@ -172,8 +248,6 @@ namespace Noggit::Formats::ADT::ForeverTerrain
 
     if (edited(mask, ForeverChunkEdit::Area))
       native.areaid = changed.areaid;
-    if (edited(mask, ForeverChunkEdit::Height))
-      native.ypos = changed.ypos;
     if (edited(mask, ForeverChunkEdit::Flags))
       native.flags.flags.impass = changed.flags.flags.impass;
     if (edited(mask, ForeverChunkEdit::Holes))
@@ -194,12 +268,10 @@ namespace Noggit::Formats::ADT::ForeverTerrain
     if (edited(mask, ForeverChunkEdit::GroundEffectStencil))
       std::copy(std::begin(changed.doodadStencil), std::end(changed.doodadStencil), native.doodadStencil);
 
-    auto const height = edited(mask, ForeverChunkEdit::Height) ? find(edited_parts, tag("MCVT")) : nullptr;
+    auto const height = height_edits.empty() ? Bytes{} : mergeHeightBytes(native, old_parts, height_edits);
     auto const normal = edited(mask, ForeverChunkEdit::Normals) ? find(edited_parts, tag("MCNR")) : nullptr;
     auto const color = edited(mask, ForeverChunkEdit::Color) ? find(edited_parts, tag("MCCV")) : nullptr;
     auto const shadow = edited(mask, ForeverChunkEdit::Shadow) ? find(edited_parts, tag("MCSH")) : nullptr;
-    if (edited(mask, ForeverChunkEdit::Height) && (!height || height->body.size() != 145 * sizeof(float)))
-      throw std::runtime_error("Edited Forever ROOT has no full heightmap.");
     if (edited(mask, ForeverChunkEdit::Normals) && !normal)
       throw std::runtime_error("Edited Forever ROOT has no normals.");
 
@@ -234,8 +306,8 @@ namespace Noggit::Formats::ADT::ForeverTerrain
 
     for (auto const& part : old_parts)
     {
-      if (part.kind == tag("MCVT") && height)
-        append_subchunk(part.kind, nullptr, height->body);
+      if (part.kind == tag("MCVT") && !height.empty())
+        append_subchunk(part.kind, nullptr, height);
       else if (part.kind == tag("MCNR") && normal)
         append_subchunk(part.kind, nullptr, mergeNormalBytes(part.body, normal->body));
       else if (part.kind == tag("MCCV") && color)
@@ -246,8 +318,6 @@ namespace Noggit::Formats::ADT::ForeverTerrain
             && (part.kind != tag("MCSH") || !edited(mask, ForeverChunkEdit::Shadow)))
         append_subchunk(part.kind, &part, part.body);
     }
-    if (height && !find(old_parts, tag("MCVT")))
-      append_subchunk(tag("MCVT"), nullptr, height->body);
     if (normal && !find(old_parts, tag("MCNR")))
       append_subchunk(tag("MCNR"), nullptr, mergeNormalBytes({}, normal->body));
     if (edited(mask, ForeverChunkEdit::Color))
@@ -264,14 +334,6 @@ namespace Noggit::Formats::ADT::ForeverTerrain
         append_subchunk(tag("MCSH"), nullptr, shadow->body);
       if (!shadow) native.ofsShadow = native.sizeShadow = 0;
     }
-    // An explicitly new tile has no backing sound table. Existing sound data
-    // always stays native, including configurations the legacy editor cannot read.
-    if (old_parts.empty() && height && normal)
-      if (auto const* sounds = find(edited_parts, tag("MCSE")))
-      {
-        append_subchunk(tag("MCSE"), nullptr, sounds->body);
-        native.nSndEmitters = changed.nSndEmitters;
-      }
     std::memcpy(output.data(), &native, sizeof(native));
     return output;
   }

@@ -64,6 +64,15 @@ namespace Noggit::Formats::ADT
 
   using ForeverChunkEdits = std::array<std::uint16_t, 256>;
 
+  struct ForeverHeightEdit
+  {
+    unsigned vertex;
+    float before;
+    float after;
+  };
+
+  using ForeverHeightEdits = std::array<std::vector<ForeverHeightEdit>, 256>;
+
   using ForeverExportFiles = std::vector<std::pair<std::string, std::vector<std::uint8_t>>>;
 
   struct ForeverSaveBatch
@@ -74,6 +83,7 @@ namespace Noggit::Formats::ADT
   struct ForeverSaveOptions
   {
     ForeverChunkEdits chunks{};
+    ForeverHeightEdits heights;
     std::set<std::uint32_t> object_uids;
     std::map<std::uint32_t, std::uint32_t> object_file_ids;
     std::map<std::uint32_t, std::array<float, 6>> object_bounds;

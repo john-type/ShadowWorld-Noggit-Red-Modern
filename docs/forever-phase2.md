@@ -50,7 +50,48 @@ The dry-ground exception is limited to the verified flat ocean at elevation zero
 
 Across 31,26, 31,27, 31,30 and 32,26, all 65,536 tile-interior `MASD` depth samples matched the native half-float result exactly. Active cells used their upper-left water height minus the maximum of their four ROOT corners and center, clamped to zero. Inactive cells had zero depth. The adjacent depth aprons matched all 528 shared samples per seam on the two seams checked. This establishes the relevant depth behavior for these fixtures. The full Forever generator, including visibility, shore direction, and shared raster data for a wet edit, remains unverified. A stroke that reaches the shore, lowers terrain to the water plane, or changes a coarse triangle reaching protected water still fails before publication. [Native liquid format reference](https://wowdev.wiki/ADT/v18#MASD_(Forever))
 
-On 32,26 a small raise or lower at the center of cell 17,33 now exports. Raising the shared corner `(18,34)` by one yard still fails because a level-3 terrain triangle reaches the row-32 shoreline buffer. A ten-yard raise at the center also triggers a coarser refinement spanning that buffer. These cases require a way to keep the terrain mesh over the protected shoreline unchanged, or a verified native liquid rebuild.
+### Multi-vertex strokes and the distant terrain surface
+
+Windows testing at `e09a7d7` confirmed 35 loaded tiles and zero changed tiles on an untouched save, a successful sculpt on 31,28, and a fine-terrain edit that reached the coarse LOD guard on 32,26. The log identified the tile and save stage. It did not record the changed height samples, so the exact Windows stroke cannot be reconstructed from that log.
+
+A coarse triangle can span several fine cells. Changing one of its vertices changes its interpolated height across the triangle, and the error-driven refiner can split neighboring triangles to keep their shared edges continuous. The previous guard also treated a point or edge contact as a surface change whenever the triangle's indices or any of its vertices changed. On the exact 32,26 fixture one inland brush first reported a coarse triangle that met the protected cell only at `(32,32)`. That vertex was unchanged. The same effect occurred near the 31,30 lake and the 33,49 river.
+
+The export now checks the surface over the protected cells. It accepts a changed face touching a protected cell at an unchanged edge or point. A replacement face covering protected water must be a subdivision of an original projected face, and the vertices contributing to the overlap must agree exactly with its original plane. Along the dry side of the verified sea-level ocean and its dry patch fringe, a coarse change can also pass when `MASD` identifies zero depth and a dry signed distance, and both surfaces stay above sea level there. Fine-height edits still have the original shoreline and shared-apron protections. The existing refinement error checks, vertex grid, triangle limits, skirts, and save transaction still apply.
+
+Native LOD has one shared height per point on a fixed 33,025-vertex terrain grid across all four levels. Extra vertex indices describe skirts. A general cut along a protected boundary can need an off-grid vertex or a different height at the same grid point in two levels. For example, the original 32,26 coarse edge through `(18,33)` interpolates to about `1.70095056` yards, while the existing grid sample is `1.73634171`. Substituting that sample would change the shoreline. Further constrained refinement would need representable cuts and compatible heights at all levels, with independent coverage, seam and surface checks. The exporter still refuses a stroke if the resulting protected geometry cannot be verified. [Azeroth 32,26 LOD](https://forever.rexas.tools/api/file/1286885?builds=wowf%401.60.1.71037)
+
+The exact 32,26 tests now save a shallow five-sample stroke near cell `(17.5,34.5)` and a 170-sample stroke at `(22.5,46.5)` with a radius of five cells. An inland stroke at `(31.5,65.5)` still changes a level-0 triangle over protected cells `(31,31)`, `(32,31)`, and `(32,32)`. The test requires the export to report those contacts and retain the previously staged batch. This case needs a finer mesh that isolates the inland change without shifting the original plane over the coast.
+
+### Height encoding and small edits
+
+The legacy editor serializer sets the MCNK base to the first edited vertex and recomputes all relative heights. With stock 71037 Azeroth 32,26, raising only vertex 0 of MCNK `(7,4)` by 0.33 yards in that serializer moves the untouched sample at tile vertex `(64,33)` from `0.7386261224746704` to `0.7386260032653809` after reloading the floats. That sample helps define the shoreline at cells `(63,32)` and `(64,32)`. This reproduces a distinct false-change mechanism. The supplied Windows log cannot identify whether it contributed to that particular coarse LOD rejection.
+
+Forever saves now carry the exact authored absolute heights alongside the legacy serialization stream. The native writer checks each edited vertex against the saved baseline, preserves the original chunk base and untouched relative bytes when the targets are representable, and verifies the resulting absolute heights. For a target the original base cannot encode, a verified terrain-only chunk may use a zero base to encode every absolute height exactly. Chunks with unverified data that could depend on the base refuse that fallback. Native LOD updates compare edited heights exactly, so the previous `0.00001`-yard cutoff no longer drops a genuine representable change. LOD mesh approximation tolerances and the WDL format's integer quantization still apply.
+
+The split-save regression runs the legacy first-vertex arithmetic on the exact fixture and checks the production native output against the editor's original and edited heights. It covers four copies of a shared corner at `(112,32)`, a stale save, a no-op after reopening, a second edit, and an exact rebase on 31,26. One-ULP and `0.000005`-yard tests check that small changes reach the native ROOT and LOD samples. The new native encodings still need verification in the Windows editor and the target client.
+
+### Capturing a rejected sculpt on Windows
+
+The rejection includes the LOD level, triangle vertices, before and after heights, a sample of the protected cells it intersects, and changed ROOT samples inside its projection. To capture every changed height for replay, run Noggit from PowerShell with the opt-in diagnostics enabled. Use a directory where the application can write files.
+
+```powershell
+$env:NOGGIT_FOREVER_TERRAIN_DIAGNOSTICS = '1'
+.\noggit.exe --project-selector --disable-update
+```
+
+After a rejected height-only LOD update, `log.txt` reports the path to `noggit-forever-terrain-snapshot.txt`. The capture is written atomically and the next failure replaces it. It contains the original and edited height bits plus fingerprints of both starting assets. Its summary separates the number of changed absolute heights from relative samples whose encoding changed during rebasing. Use the exact ROOT and LOD that were loaded when the edit began, including any prior project overrides. The replay command runs the same LOD validator without writing map files. A mismatch in either starting asset stops replay.
+
+```powershell
+.\build-forever-phase2-tests\Release\terrain_lod_updater.exe --replay-snapshot .\azeroth_32_26.adt .\azeroth_32_26_lod.adt .\noggit-forever-terrain-snapshot.txt
+```
+
+### Native liquid regeneration research
+
+- The exact 33,49 River and lake tile has 145 active sloped river cells (`1288`, selector `20347`) and 1,368 lake cells. On a separate exact mixed tile, 31,50, 1,716 of 2,348 wet cells have two authored layers and 14 have three. MASD picks the highest active upper-left surface height. In contrast, all 2,348 cells in 31,50 map to `MALP` rectangles for the **first** authored layer. A one-patch-per-layer rebuild would create records absent from the original. [Azeroth 33,49 ROOT](https://forever.rexas.tools/api/file/778232?builds=wowf%401.60.1.71037) · [Azeroth 31,50 ROOT](https://forever.rexas.tools/api/file/777837?builds=wowf%401.60.1.71037)
+- Across the six sampled tiles, `MASD` signed-water eligibility matched exactly when an active layer exists and the lowest ROOT corner is below the highest active upper-left water height. Eligible cells whose five-sample depth is zero were the observed zero-distance shoreline seeds. The fixtures do not distinguish whether the center also participates in eligibility. An exact Euclidean transform from the stock seeds matched 104,506 of 104,544 absolute half-float distances, and the nearest tied seeds reproduced 101,243 of 102,040 nonzero directions. The sweep and direction tie policy still leave mismatches. The dense surface-height field on dry ground also requires further validation. [Native liquid format reference](https://wowdev.wiki/ADT/v18#MASD_(Forever))
+- `MLLD` visibility matched the union of authored masks on all six tiles. For all 26,125 active cells, its depth matched the floor-average of the first active layer's ROOT depth bytes. Use four vertices in an interior cell, the two vertices on the tile's outer edge for an edge cell, and the single outer vertex for a tile corner. All 47 verified `MALP` record bounds matched the water-corner extrema for the first layer covered by that patch. Patch subdivision and tessellation choice still require validation. The tested adjacent tiles had identical depth bytes over the four-sample `MASD` overlap at a stride of 128. Signed distance and direction depend on each tile's window and need their own seam tests. [Native patch format reference](https://wowdev.wiki/ADT/v18#MALP_(Forever))
+
+Before enabling native wet writes, reproduce those stock layers and masks in a read-only reference tool, including overlap cases and neighborhoods with mixed dry, ocean, lake and river tiles. Verify the shoreline seeds, distance and direction output, dense surface heights, `MLLD` depth, patch tessellation and water bounds against independent tiles. Then test controlled wet edits in the target client and compare transitions at every LOD, shore appearance, and depth continuity across adjacent tiles. Publish only complete validated tile groups in one transaction. Preserve the current rejection when any required companion, layout or calculation is uncertain.
 
 ## Automated verification
 
@@ -62,19 +103,23 @@ cmake --build build-forever-phase2-tests --config Release --parallel 4
 ctest --test-dir build-forever-phase2-tests -C Release --output-on-failure
 ```
 
-For the wet-tile tests, also configure `-DNOGGIT_FOREVER_WET_FIXTURE_DIR=C:/NoggitLab/OriginalWet`. Export the original CASC files for 31,26, 31,27, 31,30 and 32,26 into that directory under names such as `azeroth_31_26.adt` and `azeroth_31_26_lod.adt`. The dedicated terrain test needs the ROOT and terrain LOD. The production save regression also uses TEX0, OBJ0 and OBJ1. Client assets are kept outside Git.
+For the wet-tile tests, also configure `-DNOGGIT_FOREVER_WET_FIXTURE_DIR=C:/NoggitLab/OriginalWet`. Export the original CASC files for 31,26, 31,27, 31,30, 32,26 and 33,49 into that directory under names such as `azeroth_31_26.adt` and `azeroth_31_26_lod.adt`. The dedicated terrain test needs the ROOT and terrain LOD. The production save regression also uses TEX0, OBJ0 and OBJ1. Client assets are kept outside Git.
 
-| Split part | 31,26 FileDataID | 31,27 FileDataID | 31,30 FileDataID | 32,26 FileDataID |
-| --- | --- | --- | --- | --- |
-| ROOT | 777717 | 777722 | 777737 | 777917 |
-| TEX0 | 777720 | 777725 | 777740 | 777920 |
-| OBJ0 | 777718 | 777723 | 777738 | 777918 |
-| OBJ1 | 777719 | 777724 | 777739 | 777919 |
-| LOD | 1286884 | 1286929 | 1287047 | 1286885 |
+| Split part | 31,26 FileDataID | 31,27 FileDataID | 31,30 FileDataID | 32,26 FileDataID | 33,49 FileDataID |
+| --- | --- | --- | --- | --- | --- |
+| ROOT | 777717 | 777722 | 777737 | 777917 | 778232 |
+| TEX0 | 777720 | 777725 | 777740 | 777920 | 778235 |
+| OBJ0 | 777718 | 777723 | 777738 | 777918 | 778233 |
+| OBJ1 | 777719 | 777724 | 777739 | 777919 | 778234 |
+| LOD | 1286884 | 1286929 | 1287047 | 1286885 | 1287920 |
 
 The 32,26 ROOT SHA-256 is `bc7d9c74d1e2106ca974c471590284694a797d6326a2540e12c02af5807c77ef`. The 32,26 LOD SHA-256 is `ee8e161ab187715773bba06d4fdf5b407d00b8b402eafc2cdd2ecc4cf4d25a49`.
 
-The 31,27 ROOT SHA-256 is `55ac5d6bc3a84cb2bc47abc2afd753e49b2caeb5bff8d9884ca109509822de0f`. The 31,27 LOD SHA-256 is `9d9ff914a6721a1adc076811448b3d9cb64b7d3be144f23bcf6af34f288064fc`. The tests check dry sculpting, repeated edits and reopening, rejected shoreline and underwater changes, and preservation after a failed save in a batch. The 32,26 cases cover edits inside the verified dry part of the ocean rectangle, shoreline and sea-plane rejections, ambiguous raster evidence, and coarse triangle rejection. An unsupported liquid-object fixture verifies that a no-edit or texture-only save can preserve its native bytes without initiating a terrain LOD update. The multi-tile regression exercises native texture binding and GPU upload bookkeeping with 25 and then 35 loaded tiles, and checks that a localized sculpt stages one tile. The production save and multi-tile regressions use test doubles for application state and file publication. All **33 portable CTest tests** and all **43 CTest tests with Qt 5.15.2 and OpenGL** passed on Linux with the exact assets. Windows verification of the 32,26 change remains pending.
+The 33,49 ROOT SHA-256 is `6c310011b2132c86a8ed8ed7882508375bd4b295b384a202f9e5326d22340b34`. The 33,49 LOD SHA-256 is `2fd22579f7d16fbfaa0e7e52037715bbc1380498f60e9b6091f9624dbb7b9251`.
+
+The 31,27 ROOT SHA-256 is `55ac5d6bc3a84cb2bc47abc2afd753e49b2caeb5bff8d9884ca109509822de0f`. The 31,27 LOD SHA-256 is `9d9ff914a6721a1adc076811448b3d9cb64b7d3be144f23bcf6af34f288064fc`.
+
+The brush tests use deterministic sculpt, flatten and snapshot-based smoothing edits on the original height grids. They cover different radii and strengths, multi-stamp drags across MCNK edges, undo and reopening, dry shoreline acceptance, tile-edge and wet refusal, and preservation of untouched samples and liquid bytes. The production split-save regression checks that a failed brush leaves the previously staged batch unchanged. An unsupported liquid-object fixture also verifies no-edit and texture-only preservation. The 25- and 35-tile load, render and edit-state tests continue to run. All **35 portable CTest tests** and all **45 CTest tests with Qt 5.15.2 and OpenGL** passed on Linux with the five native wet fixture pairs. Windows editor and native-client rendering verification of the new brush behavior remain pending.
 
 ## Live acceptance
 
@@ -84,5 +129,5 @@ The 31,27 ROOT SHA-256 is `55ac5d6bc3a84cb2bc47abc2afd753e49b2caeb5bff8d9884ca10
 4. Paint a small patch with an existing texture. Measure changed alpha samples and selectors and confirm untouched chunks retain their bytes. In a separate run change a ground effect and paint an exclusion stencil. Confirm the selected ground-effect models still load, the change is local to the expected layer or mask, and the affected area survives reopening.
 5. Make a small height-only edit on 31,28. Prefer an interior point, then test a boundary in a separate project. Verify ROOT changes are confined to modified heights and necessary normals, native color/normal metadata is intact, LOD and WDL update only when needed, every WDL pointer remains valid and other tile records remain identical. Keep a deliberately unsupported hole edit in its own disposable project and verify it reports a refusal while the prior project bytes remain intact.
 6. Open the area around 31,27 and save without editing. The Save Changed log should show zero changed tiles. On 31,26, 31,27 and 31,30 make small inland edits away from the water and tile edges. Verify only the edited tiles are staged. Undo a sculpt before saving and confirm zero changed tiles again. Save a different sculpt, reopen the project, and confirm it persists without marking its neighbors changed. In separate disposable projects, try a shoreline crossing and an underwater height edit. Check the dialog for the tile coordinates and reason, and verify the previous export is unchanged.
-7. On 32,26, use a small brush for a shallow edit centered on cell 17,33, then save twice. Check that the second save has no pending tiles and that the resolved `MH2O`, `MLLD`, `MASD`, and `MALP` chunks match the originals. In a separate project, try a stroke crossing row 32 or one lowering the cell through sea level. The failure should leave the previous export intact.
+7. On 32,26, try a shallow brush over several dry vertices around cell 17,34, then a wider inland brush. Save twice and check that the second save has no pending tiles and the `MH2O`, `MLLD`, `MASD`, and `MALP` chunks match the originals. In a separate project, try a stroke crossing row 32 or lowering the dry terrain through sea level. The failure should leave the previous export intact. Enable the diagnostic capture if a dry brush still fails and keep the original ROOT and LOD used for the stroke.
 8. Record the chosen modes, filenames, comparator exit codes and `log.txt`. Native client rendering and server-side collision require separate verification after authorizing deployment to a test environment. Project export alone verifies the asset structure.

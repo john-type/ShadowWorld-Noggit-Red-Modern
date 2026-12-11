@@ -6,7 +6,7 @@ enable_testing()
 
 set(NOGGIT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../src")
 set(NOGGIT_FOREVER_FIXTURE_DIR "" CACHE PATH "Directory containing the original Forever 71037 azeroth_31_28 split tile")
-set(NOGGIT_FOREVER_WET_FIXTURE_DIR "" CACHE PATH "Directory containing original Forever 71037 Azeroth 31,26/27/30 and 32,26 split tiles")
+set(NOGGIT_FOREVER_WET_FIXTURE_DIR "" CACHE PATH "Directory containing original Forever 71037 wet Azeroth split tiles")
 function(noggit_test name)
   cmake_parse_arguments(TEST "" "" "ARGS" ${ARGN})
   add_executable(${name} ${TEST_UNPARSED_ARGUMENTS})
@@ -26,7 +26,7 @@ noggit_test(uid_geometry uid_geometry.cpp "${NOGGIT_SOURCE}/noggit/formats/adt/U
 noggit_test(terrain_lod_updater terrain_lod_updater.cpp
   "${NOGGIT_SOURCE}/noggit/formats/adt/TerrainLodUpdater.cpp")
 if(NOGGIT_FOREVER_WET_FIXTURE_DIR)
-  foreach(tile IN ITEMS 31_26 31_27 31_30 32_26)
+  foreach(tile IN ITEMS 31_26 31_27 31_30 32_26 33_49)
     if(EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_${tile}.adt"
         AND EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_${tile}_lod.adt")
       list(APPEND forever_wet_tiles "${tile}")
@@ -39,7 +39,7 @@ if(NOGGIT_FOREVER_WET_FIXTURE_DIR)
     endif()
   endforeach()
   if(NOT forever_wet_tiles)
-    message(WARNING "No matching stock Forever Azeroth 31,26/27/30 or 32,26 ROOT and terrain LOD files found.")
+    message(WARNING "No matching stock Forever wet Azeroth ROOT and terrain LOD files found.")
   endif()
 endif()
 

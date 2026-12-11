@@ -1,6 +1,7 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 
 #include <noggit/formats/adt/ShadowlandsADTCodec.hpp>
+#include <noggit/formats/adt/ForeverTerrainDiagnostic.hpp>
 #include <noggit/formats/adt/ForeverTerrainLayout.hpp>
 #include <noggit/formats/adt/TextureMetadata.hpp>
 #include <noggit/formats/adt/RetailObjectTables.hpp>
@@ -100,6 +101,33 @@ namespace Noggit::Formats::ADT
         if (required)
           throw;
         return {};
+      }
+    }
+
+    void capture_forever_terrain_failure(std::string const& root_path,
+                                         std::vector<std::uint8_t> const& original_root,
+                                         std::vector<std::uint8_t> const& original_lod,
+                                         std::vector<std::uint8_t> const& updated_root, bool holes)
+    {
+      if (qgetenv("NOGGIT_FOREVER_TERRAIN_DIAGNOSTICS") != "1") return;
+      try
+      {
+        if (holes) throw std::runtime_error("Height snapshots cannot replay hole changes.");
+        auto const snapshot = ForeverTerrainDiagnostic::snapshot(original_root, original_lod, updated_root);
+        auto const path = QDir::current().absoluteFilePath(QStringLiteral("noggit-forever-terrain-snapshot.txt"));
+        QSaveFile file(path);
+        file.setDirectWriteFallback(false);
+        if (!file.open(QIODevice::WriteOnly)
+            || file.write(snapshot.data(), static_cast<qint64>(snapshot.size())) != static_cast<qint64>(snapshot.size())
+            || !file.commit())
+          throw std::runtime_error("Could not write " + path.toStdString() + ": " + file.errorString().toStdString());
+        Log << "[ADT Save] Captured the failed Forever terrain edit for " << root_path
+            << " at " << path.toStdString() << std::endl;
+      }
+      catch (std::exception const& error)
+      {
+        LogError << "[ADT Save] Could not capture the failed Forever terrain edit for " << root_path
+                 << ": " << error.what() << std::endl;
       }
     }
 
@@ -285,7 +313,8 @@ namespace Noggit::Formats::ADT
       ForeverChunkEdits const* edits = nullptr,
       std::vector<std::uint32_t> const* legacy_to_native_texture_slots = nullptr,
       std::array<std::uint64_t, 256> const* mapping_cells = nullptr,
-      std::vector<std::uint32_t> const* native_texture_ids = nullptr)
+      std::vector<std::uint32_t> const* native_texture_ids = nullptr,
+      ForeverHeightEdits const* heights = nullptr)
     {
       auto const modern_chunks = parse_chunks(modern, root_part ? "modern ROOT" : "modern TEX0");
       auto const legacy_chunks = parse_chunks(legacy, "legacy ADT");
@@ -326,7 +355,9 @@ namespace Noggit::Formats::ADT
           if (root_part)
           {
             auto const affected = mapping_cells ? (*mapping_cells)[index] : ForeverTerrain::all_mapping_cells;
-            rewritten = make_chunk(chunk.magic, ForeverTerrain::rewriteRoot(native, canonical, mask, affected));
+            auto const targets = heights ? std::span<ForeverHeightEdit const>{(*heights)[index]}
+                                         : std::span<ForeverHeightEdit const>{};
+            rewritten = make_chunk(chunk.magic, ForeverTerrain::rewriteRoot(native, canonical, mask, affected, targets));
           }
           else
           {
@@ -2445,6 +2476,10 @@ namespace Noggit::Formats::ADT
     {
       auto const& original_root = backing.part(ShadowlandsADTPart::Root).bytes;
       auto root = original_root;
+      for (std::size_t i = 0; i < options.chunks.size(); ++i)
+        if (ForeverTerrain::edited(options.chunks[i], ForeverChunkEdit::Height) == options.heights[i].empty())
+          throw std::runtime_error("Forever height intent is missing or disagrees with the terrain chunk flags at "
+            + std::to_string(i % 16) + "," + std::to_string(i / 16) + ".");
       auto const& original_tex0 = backing.part(ShadowlandsADTPart::Tex0).bytes;
       auto tex0 = original_tex0;
       std::array<std::uint64_t, 256> mapping{};
@@ -2457,7 +2492,7 @@ namespace Noggit::Formats::ADT
       }
       if (std::any_of(options.chunks.begin(), options.chunks.end(), ForeverTerrain::writesRoot))
       {
-        root = rewrite_mcnks(root, legacy, true, &options.chunks, nullptr, &mapping);
+        root = rewrite_mcnks(root, legacy, true, &options.chunks, nullptr, &mapping, nullptr, &options.heights);
         if (root != original_root) preserve_forever_root_offsets(original_root, root);
       }
 
@@ -2489,7 +2524,16 @@ namespace Noggit::Formats::ADT
       {
         if (original_lod.empty() || !options.prepare_horizon)
           throw std::runtime_error("Forever terrain geometry requires native LOD and WDL sources.");
-        lod = TerrainLodUpdater::update(original_root, original_lod, root, nullptr, false, true);
+        try
+        {
+          lod = TerrainLodUpdater::update(original_root, original_lod, root, nullptr, false, true);
+        }
+        catch (std::runtime_error const&)
+        {
+          capture_forever_terrain_failure(backing.source.paths[part_index(ShadowlandsADTPart::Root)],
+                                          original_root, original_lod, root, holes);
+          throw;
+        }
         parts = options.prepare_horizon(original_root, root, heights, holes);
       }
       auto stage = [&](ShadowlandsADTPart part, Bytes& bytes)

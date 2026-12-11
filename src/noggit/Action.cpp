@@ -4,6 +4,7 @@
 #include <noggit/ChunkWater.hpp>
 #include <noggit/ContextObject.hpp>
 #include <noggit/MapChunk.h>
+#include <noggit/MapTile.h>
 #include <noggit/MapView.h>
 #include <noggit/SceneObject.hpp>
 #include <noggit/texture_set.hpp>

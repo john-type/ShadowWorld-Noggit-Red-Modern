@@ -21,6 +21,7 @@
 #include <bitset>
 #include <exception>
 #include <sstream>
+#include <stdexcept>
 
 struct color
 {
@@ -117,7 +118,7 @@ map_horizon::map_horizon(const std::string& basename, World * const world)
   }
 
   auto* client = Application::NoggitApplication::instance()->clientData();
-  bool const forever = client->version() == BlizzardArchive::ClientVersion::FOREVER;
+  bool const is_forever = client->version() == BlizzardArchive::ClientVersion::FOREVER;
   BlizzardArchive::ClientFile wdl_file(_filename, client);
 
   uint32_t fourcc;
@@ -210,7 +211,7 @@ map_horizon::map_horizon(const std::string& basename, World * const world)
             if (wdl_file.getPos() < wdl_file.getSize())
             {
                 wdl_file.read(&fourcc, 4);
-                if (forever && fourcc == 'MAOE')
+                if (is_forever && fourcc == 'MAOE')
                 {
                     wdl_file.read(&size, 4);
                     if (size != 32 || size > wdl_file.getSize() - wdl_file.getPos())
@@ -405,7 +406,7 @@ void map_horizon::update_horizon_tile(MapTile* mTile)
                 updated->height_16[i][j] = getWdlheight(mTile, x + CHUNKSIZE / 2.0f, y + CHUNKSIZE / 2.0f);
         }
     }
-    bool const forever = Application::NoggitApplication::instance()->clientData()->version()
+    bool const is_forever = Application::NoggitApplication::instance()->clientData()->version()
       == BlizzardArchive::ClientVersion::FOREVER;
     // Holes
     for (int i = 0; i < 16; ++i)
@@ -419,7 +420,7 @@ void map_horizon::update_horizon_tile(MapTile* mTile)
                 continue;
             // the ordering seems to be : short array = Y axis, flags values = X axis and the values are for a whole chunk.
 
-            bool const fullyEmpty = forever && chunk->header_flags.flags.high_res_holes
+            bool const fullyEmpty = is_forever && chunk->header_flags.flags.high_res_holes
               ? chunk->getHighResHoleMask() == ~std::uint64_t{0}
               : chunk->getHoleMask() == 0xffffu;
             if (fullyEmpty)

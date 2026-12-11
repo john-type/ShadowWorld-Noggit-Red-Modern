@@ -11,6 +11,12 @@ namespace
       throw std::runtime_error(message);
   }
 
+  bool saveNative(ShadowlandsADTBackingStore const& backing, Bytes const& canonical,
+                  ForeverSaveOptions const& options)
+  {
+    return ShadowlandsADTCodec::saveFromLegacy(backing, canonical, nullptr, derived_save_policy::rebuild, &options);
+  }
+
   std::uint16_t editMask(auto... edits)
   {
     return (std::uint16_t{} | ... | static_cast<std::uint16_t>(edits));
@@ -192,7 +198,7 @@ namespace
     }
     ForeverSaveOptions options;
     options.object_uids.insert(uid);
-    check(!save_forever(backing, canonical, options) && published.size() == 2
+    check(!saveNative(backing, canonical, options) && published.size() == 2
           && published[0].first == backing.source.paths[part_index(ShadowlandsADTPart::Obj0)]
           && published[1].first == backing.source.paths[part_index(ShadowlandsADTPart::Obj1)],
           "Object-only edit staged unrelated terrain/texture/horizon data");
@@ -206,7 +212,7 @@ namespace
     published.clear();
     try
     {
-      save_forever(backing, canonical, options);
+      saveNative(backing, canonical, options);
     }
     catch (std::runtime_error const& error)
     {
@@ -226,7 +232,7 @@ namespace
     options.batch = &batch;
     for (unsigned repeat = 0; repeat < 2; ++repeat)
     {
-      check(!save_forever(backing, texture_edit, options) && published.empty(),
+      check(!saveNative(backing, texture_edit, options) && published.empty(),
             "Validation published part of a deferred save batch");
       check(batch.files == immediate_files, "Deferred save wrote duplicate or different parts");
     }
@@ -247,14 +253,14 @@ namespace
     auto const original_root = backing.part(root_part).bytes;
     auto const original_tex = backing.part(tex_part).bytes;
     ForeverSaveOptions options;
-    check(!save_forever(backing, {}, options) && published.empty(),
+    check(!saveNative(backing, {}, options) && published.empty(),
           "No-edit save staged content");
     if (exact)
       checkObjectOnlySave(backing);
 
     options.chunks[0] = editMask(Edit::Texture, Edit::GroundEffectMapping);
     auto const texture_edit = canonicalEdit(backing, 0, true, false, false);
-    check(!save_forever(backing, texture_edit, options) && published.size() == 2,
+    check(!saveNative(backing, texture_edit, options) && published.size() == 2,
           "Texture and selector edit staged unrelated files");
     check(published[0].first == backing.source.paths[part_index(root_part)]
           && published[1].first == backing.source.paths[part_index(tex_part)],
@@ -272,11 +278,11 @@ namespace
 
     backing.part(root_part).bytes = published[0].second;
     backing.part(tex_part).bytes = published[1].second;
-    check(!save_forever(backing, texture_edit, options) && published.empty(),
+    check(!saveNative(backing, texture_edit, options) && published.empty(),
           "Repeat save emitted already accepted content");
     options.chunks[0] = editMask(Edit::Effects);
     auto const effect_edit = canonicalEdit(backing, 0, false, true, false);
-    check(!save_forever(backing, effect_edit, options) && published.size() == 1
+    check(!saveNative(backing, effect_edit, options) && published.size() == 1
           && published[0].first == backing.source.paths[part_index(tex_part)],
           "Ground-effect metadata edit staged unrelated files");
     checkChangedOnly(backing.part(tex_part).bytes, published.front().second, 0);
@@ -300,7 +306,7 @@ namespace
             "Incorrect inputs passed to the horizon writer");
       return {{"azeroth.wdl", {18}}};
     };
-    check(save_forever(backing, height_edit, options) && published.size() == 3
+    check(saveNative(backing, height_edit, options) && published.size() == 3
           && published[0].first == "azeroth.wdl"
           && published[1].first == backing.source.paths[part_index(root_part)]
           && published[2].first == backing.source.paths[part_index(ShadowlandsADTPart::Lod)],

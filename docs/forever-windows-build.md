@@ -53,6 +53,8 @@ ctest --test-dir $tests -C Release --output-on-failure
 
 Check the configure output for Windows SDK `10.0.26100.0` and `The CXX compiler identification is MSVC 19.44.35230.0`. Stop if configuration or compilation fails. If CTest skips an OpenGL test, check the graphics driver and whether the test can create a usable context before counting it as covered. The Release executable and the deployed DLLs and resources are under `build-forever-phase2\bin\Release`.
 
+The regression build also compiles the production export sources with Qt keywords enabled. To run that compile check on its own, use `cmake --build $tests --config Release --target forever_native_export_qt_compile`.
+
 ## Stage a separate runtime and project
 
 The original upstream **v1.4.6 Windows x64 release** supplies `definitions-forever` and `listfile.csv`. The commands copy these inputs to a new runtime directory alongside the newly built editor. The original Noggit and game installations serve as read-only inputs. [Upstream v1.4.6 release](https://github.com/Jedert-ShadowWorld/ShadowWorld-Noggit-Red-Modern/releases/tag/v1.4.6)

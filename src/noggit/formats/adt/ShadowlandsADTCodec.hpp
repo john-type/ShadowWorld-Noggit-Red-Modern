@@ -122,7 +122,7 @@ namespace Noggit::Formats::ADT
                                std::vector<std::uint8_t> const& legacy_adt,
                                RetailObjectTransfer::WmoSources const* wmo_sources = nullptr,
                                derived_save_policy derived = derived_save_policy::rebuild,
-                               ForeverSaveOptions const* forever = nullptr);
+                               ForeverSaveOptions const* forever_options = nullptr);
     static void commitForeverSaveBatch(ForeverSaveBatch const& batch);
   };
 }

@@ -10,8 +10,10 @@
 #include <noggit/World.h>
 #include <ClientData.hpp>
 #include <ClientFile.hpp>
+#include <algorithm>
 #include <exception>
 #include <set>
+#include <stdexcept>
 
 
 namespace Noggit

@@ -38,6 +38,7 @@ if(Python3_Interpreter_FOUND)
     VERBATIM)
   noggit_test(forever_native_save "${forever_save_source}"
     "${NOGGIT_SOURCE}/noggit/formats/adt/TerrainLodUpdater.cpp")
+  target_include_directories(forever_native_save PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
   if(NOGGIT_FOREVER_FIXTURE_DIR)
     add_test(NAME forever_native_save_71037 COMMAND forever_native_save "${NOGGIT_FOREVER_FIXTURE_DIR}")
   endif()
@@ -49,10 +50,41 @@ if(Python3_Interpreter_FOUND)
       "${CMAKE_CURRENT_LIST_DIR}/forever-save-modes-regression.inc"
     VERBATIM)
   noggit_test(forever_save_modes "${save_modes_source}")
+  target_include_directories(forever_save_modes PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
 endif()
 
 find_package(Qt5 QUIET COMPONENTS Core Widgets)
+if(TARGET Qt5::Core)
+  foreach(name IN ITEMS forever_native_save forever_save_modes)
+    if(TARGET ${name})
+      target_compile_definitions(${name} PRIVATE NOGGIT_TEST_QT_KEYWORDS)
+      target_link_libraries(${name} PRIVATE Qt5::Core)
+    endif()
+  endforeach()
+endif()
 if(Qt5_FOUND)
+  # Compile the real source with the editor's Qt headers and keyword macros.
+  add_library(forever_native_export_qt_compile OBJECT
+    "${NOGGIT_SOURCE}/noggit/formats/adt/ShadowlandsADTCodec.cpp")
+  target_include_directories(forever_native_export_qt_compile PRIVATE
+    "${NOGGIT_SOURCE}" "${NOGGIT_SOURCE}/external"
+    "${NOGGIT_SOURCE}/external/blizzard-archive-library/include")
+  target_link_libraries(forever_native_export_qt_compile PRIVATE Qt5::Widgets)
+  if(MSVC)
+    # Exercise the Windows editor headers and complete tile types as well.
+    target_sources(forever_native_export_qt_compile PRIVATE
+      "${NOGGIT_SOURCE}/noggit/Action.cpp" "${NOGGIT_SOURCE}/noggit/MapTile.cpp"
+      "${NOGGIT_SOURCE}/noggit/map_horizon.cpp")
+    target_include_directories(forever_native_export_qt_compile PRIVATE
+      "${CMAKE_CURRENT_LIST_DIR}/../include")
+    target_compile_definitions(forever_native_export_qt_compile PRIVATE NOMINMAX)
+    find_package(Qt5Sql QUIET)
+    if(TARGET Qt5::Sql)
+      target_sources(forever_native_export_qt_compile PRIVATE "${NOGGIT_SOURCE}/noggit/map_index.cpp")
+      target_link_libraries(forever_native_export_qt_compile PRIVATE Qt5::Sql)
+    endif()
+  endif()
+
   function(noggit_gl_test name)
     noggit_test(${name} ${name}.cpp ${ARGN})
     target_link_libraries(${name} PRIVATE Qt5::Widgets)

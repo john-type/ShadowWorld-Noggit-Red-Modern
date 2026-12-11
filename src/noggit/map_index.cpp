@@ -143,7 +143,7 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
   filename << "World\\Maps\\" << basename << "\\" << basename << ".wdt";
 
   auto* client = Noggit::Application::NoggitApplication::instance()->clientData();
-  bool const forever = client->version() == BlizzardArchive::ClientVersion::FOREVER;
+  bool const is_forever = client->version() == BlizzardArchive::ClientVersion::FOREVER;
   BlizzardArchive::ClientFile theFile(filename.str(), client);
 
   uint32_t fourcc;
@@ -176,7 +176,7 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
   if (!(mphd.flags & FLAG_SHADING))
   {
     mphd.flags |= FLAG_SHADING;
-    if (!forever)
+    if (!is_forever)
       changed = true;
   }
 
@@ -208,7 +208,7 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
 
       mTiles[j][i].onDisc = Noggit::Application::NoggitApplication::instance()->clientData()->existsOnDisk(adt_filename.str());
 
-			if (mTiles[j][i].onDisc && !forever)
+			if (mTiles[j][i].onDisc && !is_forever)
 			{
 				mTiles[j][i].flags |= 1;
 				changed = true;

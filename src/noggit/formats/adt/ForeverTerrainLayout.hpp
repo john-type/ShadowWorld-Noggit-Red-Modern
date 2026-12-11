@@ -223,7 +223,7 @@ namespace Noggit::Formats::ADT::ForeverTerrain
       if (kind == tag("MCRF") && native.ofsRefs) native.ofsRefs = offset;
     };
 
-    auto const emit = [&](std::uint32_t kind, Subchunk const* source, ByteView replacement)
+    auto const append_subchunk = [&](std::uint32_t kind, Subchunk const* source, ByteView replacement)
     {
       set_offset(kind, replacement);
       if (source)
@@ -235,33 +235,33 @@ namespace Noggit::Formats::ADT::ForeverTerrain
     for (auto const& part : old_parts)
     {
       if (part.kind == tag("MCVT") && height)
-        emit(part.kind, nullptr, height->body);
+        append_subchunk(part.kind, nullptr, height->body);
       else if (part.kind == tag("MCNR") && normal)
-        emit(part.kind, nullptr, mergeNormalBytes(part.body, normal->body));
+        append_subchunk(part.kind, nullptr, mergeNormalBytes(part.body, normal->body));
       else if (part.kind == tag("MCCV") && color)
-        emit(part.kind, nullptr, mergeColorBytes(part.body, color->body));
+        append_subchunk(part.kind, nullptr, mergeColorBytes(part.body, color->body));
       else if (part.kind == tag("MCSH") && shadow)
-        emit(part.kind, nullptr, shadow->body);
+        append_subchunk(part.kind, nullptr, shadow->body);
       else if ((part.kind != tag("MCCV") || !edited(mask, ForeverChunkEdit::Color))
             && (part.kind != tag("MCSH") || !edited(mask, ForeverChunkEdit::Shadow)))
-        emit(part.kind, &part, part.body);
+        append_subchunk(part.kind, &part, part.body);
     }
     if (height && !find(old_parts, tag("MCVT")))
-      emit(tag("MCVT"), nullptr, height->body);
+      append_subchunk(tag("MCVT"), nullptr, height->body);
     if (normal && !find(old_parts, tag("MCNR")))
-      emit(tag("MCNR"), nullptr, mergeNormalBytes({}, normal->body));
+      append_subchunk(tag("MCNR"), nullptr, mergeNormalBytes({}, normal->body));
     if (edited(mask, ForeverChunkEdit::Color))
     {
       native.flags.flags.has_mccv = color != nullptr;
       if (color && !find(old_parts, tag("MCCV")))
-        emit(tag("MCCV"), nullptr, mergeColorBytes({}, color->body));
+        append_subchunk(tag("MCCV"), nullptr, mergeColorBytes({}, color->body));
       if (!color) native.ofsMCCV = 0;
     }
     if (edited(mask, ForeverChunkEdit::Shadow))
     {
       native.flags.flags.has_mcsh = shadow != nullptr;
       if (shadow && !find(old_parts, tag("MCSH")))
-        emit(tag("MCSH"), nullptr, shadow->body);
+        append_subchunk(tag("MCSH"), nullptr, shadow->body);
       if (!shadow) native.ofsShadow = native.sizeShadow = 0;
     }
     // An explicitly new tile has no backing sound table. Existing sound data
@@ -269,7 +269,7 @@ namespace Noggit::Formats::ADT::ForeverTerrain
     if (old_parts.empty() && height && normal)
       if (auto const* sounds = find(edited_parts, tag("MCSE")))
       {
-        emit(tag("MCSE"), nullptr, sounds->body);
+        append_subchunk(tag("MCSE"), nullptr, sounds->body);
         native.nSndEmitters = changed.nSndEmitters;
       }
     std::memcpy(output.data(), &native, sizeof(native));
@@ -300,14 +300,14 @@ namespace Noggit::Formats::ADT::ForeverTerrain
   }
 
   inline void remapTextures(TextureChunk& edited_textures, TextureChunk const& native,
-                            std::span<std::uint32_t const> slots, std::span<std::uint32_t const> ids)
+                            std::span<std::uint32_t const> texture_index_remap, std::span<std::uint32_t const> ids)
   {
     for (std::size_t i = 0; i < edited_textures.layers.size(); ++i)
     {
       auto& layer = edited_textures.layers[i];
-      if (layer.textureID >= slots.size())
+      if (layer.textureID >= texture_index_remap.size())
         throw std::runtime_error("Edited Forever MCLY references a texture outside the path table.");
-      layer.textureID = slots[layer.textureID];
+      layer.textureID = texture_index_remap[layer.textureID];
       if (!ids.empty() && i < native.layers.size())
       {
         auto const native_slot = native.layers[i].textureID;
@@ -389,12 +389,12 @@ namespace Noggit::Formats::ADT::ForeverTerrain
   constexpr auto all_mapping_cells = std::numeric_limits<std::uint64_t>::max();
 
   inline std::uint64_t changedMappingCells(ByteView native, ByteView canonical,
-                                           std::span<std::uint32_t const> slots,
+                                           std::span<std::uint32_t const> texture_index_remap,
                                            std::span<std::uint32_t const> ids = {})
   {
     auto const old = readTextures(parse(native));
     auto updated = readTextures(parse(canonical, true));
-    remapTextures(updated, old, slots, ids);
+    remapTextures(updated, old, texture_index_remap, ids);
     // Two-bit selectors can address the first four layers. Reordered or
     // removed slots can invalidate old selectors throughout the chunk. Adding
     // a layer at the end preserves all prior slot meanings, so only cells
@@ -442,7 +442,7 @@ namespace Noggit::Formats::ADT::ForeverTerrain
   }
 
   inline Bytes rewriteTextures(ByteView native, ByteView canonical, std::uint16_t mask,
-                               std::span<std::uint32_t const> slots, std::span<std::uint32_t const> ids = {})
+                               std::span<std::uint32_t const> texture_index_remap, std::span<std::uint32_t const> ids = {})
   {
     if (!writesTextures(mask))
       return {native.begin(), native.end()};
@@ -455,7 +455,7 @@ namespace Noggit::Formats::ADT::ForeverTerrain
       throw std::runtime_error("Edited Forever TEX0 has no canonical layer table.");
     if (update_layout)
     {
-      remapTextures(updated, old, slots, ids);
+      remapTextures(updated, old, texture_index_remap, ids);
       if (find(old_parts, tag("MCLY")) && sameTextures(old, updated))
         return {native.begin(), native.end()};
     }

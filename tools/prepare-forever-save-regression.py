@@ -10,11 +10,13 @@ CODEC = ROOT / "src/noggit/formats/adt/ShadowlandsADTCodec.cpp"
 FIXTURE = ROOT / "tests/forever-save-regression.inc"
 
 HEAD = r"""
+#include "qt_keywords.hpp"
 #include <noggit/formats/adt/ShadowlandsADTCodec.hpp>
 #include <noggit/formats/adt/ForeverTerrainLayout.hpp>
 #include <noggit/formats/adt/RetailObjectTables.hpp>
 #include <noggit/formats/adt/RetailRootLayout.hpp>
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
+#include <noggit/formats/adt/TextureMetadata.hpp>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -55,6 +57,13 @@ namespace Noggit::Formats::ADT
 MOCK_SAVE = r"""
     ForeverSaveOptions::HorizonFiles published;
     void save_parts(ForeverSaveOptions::HorizonFiles const& parts) { published = parts; }
+    auto& Log = std::clog;
+    bool prepare_lod_for_save(ShadowlandsADTBackingStore const&,
+      std::vector<std::uint8_t> const&, std::vector<std::uint8_t>&,
+      std::vector<std::uint8_t>&, ForeverSaveOptions::HorizonFiles&, derived_save_policy)
+    {
+      throw std::logic_error("This fixture requires the Forever save path");
+    }
 """
 
 
@@ -77,7 +86,7 @@ def main():
         "  }\n",
         extract(source, "  bool ShadowlandsADTBackingStore::has(", "  std::string ShadowlandsADTCodec::lodReferenceDirectory("),
         extract(source, "  ShadowlandsADTRawPart const& ShadowlandsADTBackingStore::part(", "  ShadowlandsADTBackingStore ShadowlandsADTCodec::loadBackingStore("),
-        extract(source, "  namespace\n  {\n    using Bytes", "  bool ShadowlandsADTCodec::saveFromLegacy("),
+        extract(source, "  namespace\n  {\n    using Bytes", "  std::vector<std::uint8_t> ShadowlandsADTCodec::repairObjectLod("),
         FIXTURE.read_text(encoding="utf-8"),
         "\n}\n\nint main(int count, char** args) { return Noggit::Formats::ADT::verifyNativeSave(count, args); }\n",
     ]

@@ -627,10 +627,10 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
   Log << "Saving ADT \"" << _file_key.stringRepr() << "\"." << std::endl;
 
   auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
-  bool const forever = client_data->version() == BlizzardArchive::ClientVersion::FOREVER;
+  bool const is_forever = client_data->version() == BlizzardArchive::ClientVersion::FOREVER;
   Noggit::Formats::ADT::ForeverSaveOptions forever_save;
-  bool save_textures = !forever;
-  if (forever)
+  bool save_textures = !is_forever;
+  if (is_forever)
   {
     if (!finishedLoading() || loading_failed())
     {
@@ -730,7 +730,7 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
   // get every models on the tile
   for (std::uint32_t const uid : uids)
   {
-    if (forever && !_forever_object_edits.contains(uid))
+    if (is_forever && !_forever_object_edits.contains(uid))
       continue;
     auto model = world->get_model(uid);
 
@@ -738,7 +738,7 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
     {
       // todo: save elsewhere if this happens ? it shouldn't but still
       LogError << "Could not find model with uid=" << uid << " when saving " << _file_key.stringRepr() << std::endl;
-      if (forever)
+      if (is_forever)
         return false;
     }
     else
@@ -746,7 +746,7 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
       if (model.value().index() == eEntry_Object)
       {
         auto which = std::get<selected_object_type>(model.value())->which();
-        if (forever)
+        if (is_forever)
         {
           auto* object = std::get<selected_object_type>(model.value());
           if (!object->hasValidCoverage())
@@ -1033,7 +1033,7 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
     lMODF_Data[lID].rot[1] = object->dir.y;
     lMODF_Data[lID].rot[2] = object->dir.z;
 
-    auto const bounds = forever ? object->getCoverageExtents() : object->getExtents();
+    auto const bounds = is_forever ? object->getCoverageExtents() : object->getExtents();
     for (auto bound : {0, 1})
       for (auto axis : {0, 1, 2})
         lMODF_Data[lID].extents[bound][axis] = bounds[bound][axis];
@@ -1122,8 +1122,8 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
           if (object->retail_source()) wmo_sources.emplace(object->uid, *object->retail_source());
       bool const lod_updated = Noggit::Formats::ADT::ShadowlandsADTCodec::saveFromLegacy(*modern_backing, serialized,
         client_data->version() == BlizzardArchive::ClientVersion::RETAIL ? &wmo_sources : nullptr,
-        derived, forever ? &forever_save : nullptr);
-      if (forever && !batch)
+        derived, is_forever ? &forever_save : nullptr);
+      if (is_forever && !batch)
         completeForeverSave();
       if (client_data->version() == BlizzardArchive::ClientVersion::RETAIL)
       {

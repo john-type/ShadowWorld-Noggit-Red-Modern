@@ -10,9 +10,10 @@
 #include <noggit/formats/adt/RetailLiquidLod.hpp>
 #include <noggit/formats/RetailWorldTables.hpp>
 
-#include <noggit/application/NoggitApplication.hpp>
-#include <noggit/MapHeaders.h>
+// Include the standard sync stream before Qt defines the emit keyword macro.
 #include <noggit/Log.h>
+#include <noggit/MapHeaders.h>
+#include <noggit/application/NoggitApplication.hpp>
 
 #include <ClientFile.hpp>
 #include <ClientData.hpp>
@@ -331,12 +332,12 @@ namespace Noggit::Formats::ADT
           {
             if (canonical.size() < sizeof(MapChunkHeader))
               throw std::runtime_error("Canonical MCNK header is truncated when saving Forever textures.");
-            auto const slots = legacy_to_native_texture_slots
+            auto const texture_index_remap = legacy_to_native_texture_slots
               ? std::span<std::uint32_t const>{*legacy_to_native_texture_slots} : std::span<std::uint32_t const>{};
             auto const ids = native_texture_ids
               ? std::span<std::uint32_t const>{*native_texture_ids} : std::span<std::uint32_t const>{};
             rewritten = make_chunk(chunk.magic,
-              ForeverTerrain::rewriteTextures(native, canonical.subspan(sizeof(MapChunkHeader)), mask, slots, ids));
+              ForeverTerrain::rewriteTextures(native, canonical.subspan(sizeof(MapChunkHeader)), mask, texture_index_remap, ids));
           }
         }
         output.insert(output.end(), rewritten.begin(), rewritten.end());
@@ -2300,7 +2301,7 @@ namespace Noggit::Formats::ADT
       auto ids = placement_records<std::uint32_t>(tex0, *mdid, "Forever MDID");
       auto const old_size = ids.size();
       auto const unassigned = std::numeric_limits<std::uint32_t>::max();
-      std::vector<std::uint32_t> slots(paths.size(), unassigned);
+      std::vector<std::uint32_t> texture_index_remap(paths.size(), unassigned);
       auto const* listfile = Noggit::Application::NoggitApplication::instance()->clientData()->listfile();
       std::size_t index = 0;
       for (auto const& chunk : parse_chunks(legacy, "legacy ADT"))
@@ -2314,7 +2315,7 @@ namespace Noggit::Formats::ADT
         auto const textures = ForeverTerrain::readTextures(ForeverTerrain::parse(contents, true));
         for (auto const& layer : textures.layers)
         {
-          auto& slot = slots.at(layer.textureID);
+          auto& slot = texture_index_remap.at(layer.textureID);
           if (slot != unassigned) continue;
           auto const id = listfile->getFileDataID(paths.at(layer.textureID));
           if (!id)
@@ -2324,7 +2325,7 @@ namespace Noggit::Formats::ADT
           if (found == ids.end()) ids.push_back(id);
         }
       }
-      if (ids.size() == old_size) return {std::move(slots), std::move(ids)};
+      if (ids.size() == old_size) return {std::move(texture_index_remap), std::move(ids)};
 
       // Existing records keep their exact slots and optional height metadata.
       // Only the already-understood native tables may grow in parallel.
@@ -2354,7 +2355,7 @@ namespace Noggit::Formats::ADT
       for (auto const& [magic, bytes] : expanded)
         tex0 = replace_top_level_chunk(tex0, magic, bytes);
       tex0 = replace_top_level_chunk(tex0, mdid->magic, make_chunk(mdid->magic, uint32_payload(ids)));
-      return {std::move(slots), std::move(ids)};
+      return {std::move(texture_index_remap), std::move(ids)};
     }
 
     void preserve_forever_root_offsets(Bytes const& old_root, Bytes& root)
@@ -2449,9 +2450,9 @@ namespace Noggit::Formats::ADT
       std::array<std::uint64_t, 256> mapping{};
       if (std::any_of(options.chunks.begin(), options.chunks.end(), ForeverTerrain::writesTextures))
       {
-        auto const [slots, ids] = forever_texture_slots(tex0, legacy, options.chunks);
-        mapping = forever_mapping_cells(original_tex0, legacy, options.chunks, slots, ids);
-        tex0 = rewrite_mcnks(tex0, legacy, false, &options.chunks, &slots, nullptr, &ids);
+        auto const [texture_index_remap, ids] = forever_texture_slots(tex0, legacy, options.chunks);
+        mapping = forever_mapping_cells(original_tex0, legacy, options.chunks, texture_index_remap, ids);
+        tex0 = rewrite_mcnks(tex0, legacy, false, &options.chunks, &texture_index_remap, nullptr, &ids);
         if (tex0 != original_tex0) validate_tex0_alpha_layout(tex0);
       }
       if (std::any_of(options.chunks.begin(), options.chunks.end(), ForeverTerrain::writesRoot))
@@ -2530,10 +2531,10 @@ namespace Noggit::Formats::ADT
     std::vector<std::uint8_t> const& legacy_adt,
     RetailObjectTransfer::WmoSources const* wmo_sources,
     derived_save_policy derived,
-    ForeverSaveOptions const* forever)
+    ForeverSaveOptions const* forever_options)
   {
-    if (forever)
-      return save_forever(backing, legacy_adt, *forever);
+    if (forever_options)
+      return save_forever(backing, legacy_adt, *forever_options);
     auto root = rewrite_mcnks(backing.part(ShadowlandsADTPart::Root).bytes, legacy_adt, true);
     auto tex0 = rewrite_mcnks(backing.part(ShadowlandsADTPart::Tex0).bytes, legacy_adt, false);
     auto obj0 = backing.part(ShadowlandsADTPart::Obj0).bytes;

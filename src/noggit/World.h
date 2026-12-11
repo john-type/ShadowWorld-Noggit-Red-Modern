@@ -10,6 +10,7 @@
 #include <noggit/world_model_instances_storage.hpp>
 #include <noggit/ContextObject.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_set>
 #include <vector>

@@ -399,6 +399,90 @@ namespace
           "The deleted UID survives in a native placement table");
   }
 
+  template<class Entry>
+  std::vector<Entry> nativeObjectRecords(Bytes const& bytes, std::uint32_t magic)
+  {
+    auto const parts = parse_chunks(bytes, "stock object fixture");
+    auto const* part = find_chunk(parts, magic);
+    check(part != nullptr, "The object fixture is missing a native table");
+    return placement_records<Entry>(bytes, *part, "stock object fixture");
+  }
+
+  template<class Entry>
+  Bytes canonicalObjectMove(ShadowlandsADTBackingStore const& backing, Bytes const& terrain,
+                            ForeverSaveOptions& options, std::uint32_t uid, float delta)
+  {
+    constexpr bool wmo = std::is_same_v<Entry, ENTRY_MODF>;
+    constexpr auto primary = wmo ? Terrain::tag("MODF") : Terrain::tag("MDDF");
+    constexpr auto reference = wmo ? Terrain::tag("MCRW") : Terrain::tag("MCRD");
+    auto const& obj0 = backing.part(ShadowlandsADTPart::Obj0).bytes;
+    auto const& obj1 = backing.part(ShadowlandsADTPart::Obj1).bytes;
+    auto const placements = nativeObjectRecords<Entry>(obj0, primary);
+    auto const position = std::ranges::find(placements, uid, &Entry::uniqueID);
+    check(position != placements.end(), "The object fixture lost its primary placement");
+    auto moved = *position;
+    moved.pos[1] += delta;
+
+    options.object_uids.insert(uid);
+    options.object_file_ids[uid] = moved.nameID;
+    if constexpr (wmo)
+    {
+      moved.extents[0].y += delta;
+      moved.extents[1].y += delta;
+      options.object_bounds[uid] = {moved.extents[0].x, moved.extents[0].y, moved.extents[0].z,
+                                    moved.extents[1].x, moved.extents[1].y, moved.extents[1].z};
+    }
+    else
+    {
+      auto const rows = nativeObjectRecords<ENTRY_MDDF>(obj1, Terrain::tag("MLDD"));
+      auto const extents = nativeObjectRecords<LodExtent>(obj1, Terrain::tag("MLDX"));
+      auto const lod = std::ranges::find(rows, uid, &ENTRY_MDDF::uniqueID);
+      check(lod != rows.end() && extents.size() == rows.size(), "The object fixture lost its native M2 extent");
+      auto const& bound = extents.at(lod - rows.begin());
+      constexpr float midpoint = 17066.666f;
+      options.object_bounds[uid] = {midpoint - bound.max[1], bound.min[2] + delta, midpoint - bound.max[0],
+                                    midpoint - bound.min[1], bound.max[2] + delta, midpoint - bound.min[0]};
+    }
+
+    std::array<bool, 256> references{};
+    unsigned original_chunk = 0;
+    auto const index = static_cast<std::uint32_t>(position - placements.begin());
+    for (auto const& part : Terrain::parse(obj0))
+    {
+      if (part.kind != Terrain::tag("MCNK")) continue;
+      auto const subs = Terrain::parse(part.body);
+      if (auto const* refs = Terrain::find(subs, reference))
+      {
+        auto const row = placement_records<std::uint32_t>(obj0, {0, 0,
+          static_cast<std::size_t>(refs->body.data() - obj0.data()), static_cast<std::uint32_t>(refs->body.size())},
+          "stock object fixture references");
+        references.at(original_chunk) = std::ranges::find(row, index) != row.end();
+      }
+      ++original_chunk;
+    }
+    check(original_chunk == references.size() && std::ranges::any_of(references, [](bool v) { return v; }),
+          "The moved object fixture must have native terrain coverage");
+
+    Bytes canonical;
+    Terrain::appendPart(canonical, primary, raw(moved));
+    constexpr std::uint32_t candidate_index = 0;
+    auto const cells = mcnks(terrain);
+    for (unsigned chunk = 0; chunk < references.size(); ++chunk)
+    {
+      auto const& source = cells[chunk];
+      MapChunkHeader header;
+      std::memcpy(&header, source.data(), sizeof(header));
+      header.nDoodadRefs = !wmo && references[chunk];
+      header.nMapObjRefs = wmo && references[chunk];
+      Bytes cell;
+      Terrain::append(cell, raw(header));
+      Terrain::append(cell, source.subspan(sizeof(header)));
+      Terrain::appendPart(cell, Terrain::tag("MCRF"), references[chunk] ? raw(candidate_index) : ByteView{});
+      Terrain::appendPart(canonical, Terrain::tag("MCNK"), cell);
+    }
+    return canonical;
+  }
+
   std::string expectFailure(ShadowlandsADTBackingStore const& backing, Bytes const& canonical,
                             ForeverSaveOptions const& options, std::string const& expected)
   {
@@ -414,6 +498,129 @@ namespace
       return error.what();
     }
     throw std::runtime_error("Expected the save to reject: " + expected);
+  }
+
+  void checkNativeObjectEnvelope(ShadowlandsADTBackingStore const& backing, bool wmo)
+  {
+    constexpr auto root = ShadowlandsADTPart::Root, obj0 = ShadowlandsADTPart::Obj0;
+    constexpr auto obj1 = ShadowlandsADTPart::Obj1, lod = ShadowlandsADTPart::Lod;
+    auto const& root_before = backing.part(root).bytes;
+    auto const& lod_before = backing.part(lod).bytes;
+    auto const& obj1_before = backing.part(obj1).bytes;
+    auto const uid = wmo ? 65105198u : 139983u;
+    auto const part = [&](ForeverExportFiles const& files, ShadowlandsADTPart name) -> Bytes const& {
+      auto const path = backing.source.paths[part_index(name)];
+      auto const found = std::ranges::find(files, path, &ForeverExportFiles::value_type::first);
+      check(found != files.end(), "The native object envelope test missed a requested output");
+      return found->second;
+    };
+    auto const old_ranges = forever_obj1_heights(obj1_before);
+    auto const offset = forever_object_envelope_offset(lod_before);
+    std::array<float, 2> old_header;
+    std::memcpy(old_header.data(), lod_before.data() + offset, 2 * sizeof(float));
+    check(old_ranges && *old_ranges == old_header, "Stock MLHD must be the original MLDX/MLMX height union");
+    auto const move = [&](Bytes const& terrain, ForeverSaveOptions& options, float delta) {
+      return wmo ? canonicalObjectMove<ENTRY_MODF>(backing, terrain, options, uid, delta)
+                 : canonicalObjectMove<ENTRY_MDDF>(backing, terrain, options, uid, delta);
+    };
+
+    auto const no_terrain = canonicalHeightEdit(root_before, [](unsigned, unsigned, float, float, float z) { return z; });
+    if (!wmo)
+    {
+      ForeverSaveOptions options;
+      auto const inside = move(no_terrain.canonical, options, 1.f);
+      check(!saveNative(backing, inside, options) && published.size() == 2,
+            "Moving a stock M2 inside its established envelope should save only OBJ0 and OBJ1");
+    }
+
+    // Simulate a dry brush and its snapped M2 entering the same batch. WMO
+    // uses an object-only lower move so we can compare the whole LOD directly.
+    auto const amount = wmo ? -256.f : 72.f;
+    auto const terrain = wmo ? no_terrain : canonicalBrushEdit(root_before, {123.f, 85.f, 1.25f, amount});
+    ForeverSaveBatch batch;
+    ForeverSaveOptions options;
+    terrain.applyTo(options);
+    options.batch = &batch;
+    options.prepare_horizon = [](auto const&, auto const&, bool, bool) -> ForeverExportFiles {
+      return {{"azeroth.wdl", {18}}};
+    };
+    auto const canonical = move(terrain.canonical, options, amount);
+    published.clear();
+    check(saveNative(backing, canonical, options) && published.empty(), "The envelope expansion must stage without publishing");
+    check(batch.files.size() == (wmo ? 3u : 5u), "The object/terrain save staged unrelated split files");
+    auto const& obj1_after = part(batch.files, obj1);
+    auto const expected = options.object_bounds.at(uid);
+    auto const emitted = [&] {
+      if (wmo)
+      {
+        auto const placements = nativeObjectRecords<LodMapObject>(obj1_after, Terrain::tag("MLMD"));
+        auto const i = std::ranges::find(placements, uid, &LodMapObject::uniqueID);
+        check(i != placements.end(), "Moved WMO missing from OBJ1");
+        return nativeObjectRecords<LodExtent>(obj1_after, Terrain::tag("MLMX")).at(i - placements.begin());
+      }
+      auto const placements = nativeObjectRecords<ENTRY_MDDF>(obj1_after, Terrain::tag("MLDD"));
+      auto const i = std::ranges::find(placements, uid, &ENTRY_MDDF::uniqueID);
+      check(i != placements.end(), "Snapped M2 missing from OBJ1");
+      return nativeObjectRecords<LodExtent>(obj1_after, Terrain::tag("MLDX")).at(i - placements.begin());
+    }();
+    check(emitted.min[2] == expected[1] && emitted.max[2] == expected[4]
+          && emitted.radius == std::max({emitted.max[0] - emitted.min[0], emitted.max[1] - emitted.min[1],
+                                           emitted.max[2] - emitted.min[2]}),
+          "The moved native extent must preserve the new vertical bounds and native maximum span");
+
+    auto actual_lod = part(batch.files, lod);
+    auto const new_offset = forever_object_envelope_offset(actual_lod);
+    std::array<float, 2> new_header;
+    std::memcpy(new_header.data(), actual_lod.data() + new_offset, 2 * sizeof(float));
+    check(new_header == (wmo ? std::array{expected[1], old_header[1]} : std::array{old_header[0], expected[4]}),
+          "MLHD must extend exactly to the moved placement while retaining the other established bound");
+    std::copy_n(lod_before.begin() + offset, 2 * sizeof(float), actual_lod.begin() + new_offset);
+    if (wmo)
+      check(actual_lod == lod_before, "An object-only edit changed more than the two MLHD object fields");
+    else
+    {
+      auto const& root_after = part(batch.files, root);
+      checkSavedHeights(root_before, root_after, terrain.heights);
+      check(actual_lod == TerrainLodUpdater::update(root_before, lod_before, root_after, nullptr, false, true),
+            "Object envelope expansion changed unrelated terrain and liquid output from the dry brush");
+    }
+
+    auto missing = backing;
+    missing.part(lod) = {};
+    auto const complete = batch.files;
+    expectFailure(missing, canonical, options, "Cannot validate native Forever LOD object coverage");
+    check(batch.files == complete, "A missing native object envelope damaged previously staged outputs");
+    ShadowlandsADTCodec::commitForeverSaveBatch(batch);
+    check(published == complete, "Validated object expansion did not publish all affected native files");
+    check(part(published, obj0) != backing.part(obj0).bytes, "The snapped object transform was never published to OBJ0");
+  }
+
+  void checkFirstObjectEnvelope()
+  {
+    // Stock Azeroth 31,25 and 33,25 have empty paired OBJ1 tables and use
+    // the native (1, -1) envelope sentinel.
+    constexpr std::uint32_t version = 18;
+    Bytes lod, empty_obj, first_obj;
+    Terrain::appendPart(lod, Terrain::tag("MVER"), raw(version));
+    std::array header{0.f, -10.f, 20.f, 1.f, -1.f, 0.f, 0.f};
+    Terrain::appendPart(lod, Terrain::tag("MLHD"), raw(header));
+    for (auto const magic : {Terrain::tag("MLDD"), Terrain::tag("MLDX"), Terrain::tag("MLMD"), Terrain::tag("MLMX")})
+      Terrain::appendPart(empty_obj, magic, {});
+    auto const new_extent = LodExtent{{0.f, 0.f, 5.f}, {1.f, 1.f, 12.f}, 7.f};
+    auto const new_placement = ENTRY_MDDF{};
+    Terrain::appendPart(first_obj, Terrain::tag("MLDD"), raw(new_placement));
+    Terrain::appendPart(first_obj, Terrain::tag("MLDX"), raw(new_extent));
+    Terrain::appendPart(first_obj, Terrain::tag("MLMD"), {});
+    Terrain::appendPart(first_obj, Terrain::tag("MLMX"), {});
+    auto const envelope = forever_object_envelope(lod, empty_obj, first_obj);
+    check(envelope && *envelope == std::array{5.f, 12.f}, "The first object must establish both bounds from its extent");
+    patch_forever_object_envelope(lod, *envelope);
+    header[3] = 5.f;
+    header[4] = 12.f;
+    Bytes expected;
+    Terrain::appendPart(expected, Terrain::tag("MVER"), raw(version));
+    Terrain::appendPart(expected, Terrain::tag("MLHD"), raw(header));
+    check(lod == expected, "First-object envelope changed unrelated MLHD fields");
   }
 
   void checkBatch(ShadowlandsADTBackingStore const& backing, Bytes const& texture_edit,
@@ -810,6 +1017,123 @@ namespace
                      HeightBrush{17.5f, 34.5f, 0.8f, -8.f}, HeightBrush{31.5f, 65.5f, 2.5f, 20.f});
   }
 
+  void checkCoordinatedSkirtSave(std::filesystem::path const& directory,
+                                 std::filesystem::path const& snapshot_path)
+  {
+    constexpr auto root = ShadowlandsADTPart::Root, lod = ShadowlandsADTPart::Lod;
+    constexpr unsigned anchor_row = 96;
+    const std::array tiles{nativeFixture(directory, "azeroth_31_26.adt"),
+                           nativeFixture(directory, "azeroth_32_26.adt")};
+    std::ifstream snapshot(snapshot_path);
+    check(snapshot.is_open(), "Could not open the Windows skirt stroke fixture");
+    auto const captured = ForeverTerrainDiagnostic::replay(tiles[1].part(root).bytes,
+                                                           tiles[1].part(lod).bytes, snapshot);
+    std::vector<HeightSamples> cells;
+    for (auto const cell : mcnks(captured)) cells.push_back(heightSamples(cell));
+
+    // Only the eastern half of the Windows stroke was captured. A mirrored
+    // delta on the west makes an independently authored companion, with
+    // exact absolute equality at the shared ROOT vertices.
+    std::map<std::array<int, 2>, ForeverHeightEdit> east_changes;
+    auto const east = canonicalHeightEdit(tiles[1].part(root).bytes,
+      [&](unsigned chunk, unsigned vertex, float x, float y, float before) {
+        auto const after = cells[chunk].absolute(vertex);
+        if (before != after)
+          east_changes.try_emplace(std::array{int(2 * x), int(2 * y)}, ForeverHeightEdit{vertex, before, after});
+        return after;
+      });
+    check(east.changed_samples == 198, "The Windows skirt stroke must replay 198 authored heights");
+    auto const west = canonicalHeightEdit(tiles[0].part(root).bytes,
+      [&](unsigned, unsigned, float x, float y, float before) {
+        auto const peer = east_changes.find({int(2 * (128.f - x)), int(2 * y)});
+        if (peer == east_changes.end()) return before;
+        auto const& edit = peer->second;
+        return x == 128.f ? edit.after : before + (edit.after - edit.before);
+      });
+
+    auto const staged = [&](ForeverExportFiles const& files, unsigned side, ShadowlandsADTPart part) -> Bytes const& {
+      auto const& path = tiles[side].source.paths[part_index(part)];
+      auto const file = std::ranges::find(files, path, &ForeverExportFiles::value_type::first);
+      return file == files.end() ? tiles[side].part(part).bytes : file->second;
+    };
+    auto const pair = [&](ForeverExportFiles const& files, unsigned side) {
+      return TerrainLodBorderTile{tiles[side].part(root).bytes, tiles[side].part(lod).bytes,
+                                  staged(files, side, root), staged(files, side, lod)};
+    };
+    auto const anchor = [&](Bytes const& bytes, unsigned side) {
+      auto const chunks = Terrain::parse(bytes);
+      auto const* samples = Terrain::find(chunks, Terrain::tag("MLVH"));
+      auto const offset = (anchor_row * 129 + (side == 0 ? 128 : 0)) * sizeof(float);
+      check(samples && samples->body.size() >= offset + sizeof(float), "Missing captured skirt anchor");
+      float height;
+      std::memcpy(&height, samples->body.data() + offset, sizeof(height));
+      return height;
+    };
+
+    ForeverSaveBatch batch;
+    bool veto = false;
+    bool saw_coordinated_candidate = false;
+    for (unsigned side : {0u, 1u})
+    {
+      ForeverSaveOptions options;
+      options.batch = &batch;
+      auto const& edit = side == 0 ? west : east;
+      edit.applyTo(options);
+      options.prepare_horizon = [](Bytes const&, Bytes const&, bool, bool) {
+        return ForeverExportFiles{{"azeroth.wdl", {18}}};
+      };
+      options.validate_terrain_borders = [&, side](ForeverExportFiles const& files, auto const& directions) {
+        auto const dx = side == 0 ? 1 : -1;
+        check(directions == std::vector<std::array<int, 2>>{{dx, 0}},
+              "The paired skirt fixture scheduled an unexpected neighbor");
+        TerrainLodUpdater::verifySharedBorder(pair(files, side), pair(files, 1 - side), dx, 0);
+        if (side == 0)
+        {
+          saw_coordinated_candidate = sameHeightBits(anchor(staged(files, 0, lod), 0),
+                                                       anchor(tiles[0].part(lod).bytes, 0));
+          if (veto) throw std::runtime_error("Fixture rejected the coordinated native skirt");
+        }
+      };
+      auto const canonical = side == 0
+        ? canonicalObjectMove<ENTRY_MDDF>(tiles[side], edit.canonical, options, 139983, 60.f) : edit.canonical;
+      check(saveNative(tiles[side], canonical, options), "The paired skirt fixture did not stage native LOD");
+    }
+    check(batch.terrainRevisions.size() == 2
+          && !batch.terrainRevisions[0].retainedAnchors.contains({256, 2 * anchor_row})
+          && batch.terrainRevisions[1].retainedAnchors.contains({0, 2 * anchor_row})
+          && batch.terrainRevisions[0].objectEnvelope,
+          "The fixture did not create a unilateral anchor and an edited object envelope");
+    auto const original_batch = batch.files;
+    check(!sameHeightBits(anchor(staged(batch.files, 0, lod), 0), anchor(tiles[0].part(lod).bytes, 0)),
+          "The western tile had already retained the anchor without negotiation");
+
+    veto = true;
+    published.clear();
+    try
+    {
+      ShadowlandsADTCodec::commitForeverSaveBatch(batch);
+      throw std::runtime_error("The staged skirt veto was ignored");
+    }
+    catch (std::runtime_error const& error)
+    {
+      check(std::string_view(error.what()) == "Fixture rejected the coordinated native skirt", error.what());
+      check(published.empty() && batch.files == original_batch && saw_coordinated_candidate,
+            "A veto mutated or published the coordinated batch");
+    }
+    veto = false;
+    saw_coordinated_candidate = false;
+    ShadowlandsADTCodec::commitForeverSaveBatch(batch);
+    check(saw_coordinated_candidate && !published.empty() && batch.files == original_batch,
+          "An accepted coordinated skirt was not published atomically");
+    for (unsigned side : {0u, 1u})
+    {
+      check(staged(published, side, root) == staged(batch.files, side, root),
+            "Coordinating the native skirt changed saved ROOT heights");
+      check(nonTerrainLod(staged(published, side, lod)) == nonTerrainLod(staged(batch.files, side, lod)),
+            "Coordinating the native skirt changed the staged object or liquid data");
+    }
+  }
+
   void checkUnrelatedLiquidSave(ShadowlandsADTBackingStore backing, Noggit::Tests::WetTileFixture const& fixture)
   {
     constexpr auto root_part = ShadowlandsADTPart::Root;
@@ -967,6 +1291,8 @@ namespace
       checkBrushBatch(backing, {dry_x + 0.5f, dry_y + 0.5f, radius, delta},
                               {wet_x + 0.5f, wet_y + 0.5f, 0.75f, fixture.water_edit});
     }
+    if (fixture.tile == "31_26" || fixture.tile == "31_30")
+      checkNativeObjectEnvelope(backing, fixture.tile == "31_30");
   }
 }
 
@@ -974,10 +1300,17 @@ int verifyNativeSave(int count, char** args)
 {
   try
   {
+    checkFirstObjectEnvelope();
     if (count == 3 && std::string_view{args[1]} == "--paired-seam")
     {
       checkSharedVertexSave(args[2]);
       std::cout << "Shared vertex passed Forever split-save integration on exact 71037 stock assets\n";
+      return 0;
+    }
+    if (count == 4 && std::string_view{args[1]} == "--coordinated-skirt")
+    {
+      checkCoordinatedSkirtSave(args[2], args[3]);
+      std::cout << "Coordinated native skirts passed the Forever split-save transaction\n";
       return 0;
     }
     if ((count >= 3 && count <= 5) && std::string_view{args[1]} == "--forever-wet")
@@ -995,6 +1328,7 @@ int verifyNativeSave(int count, char** args)
       return 0;
     }
     check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or forever_save --paired-seam directory or "
+                      "forever_save --coordinated-skirt directory snapshot or "
                       "forever_save --forever-wet directory [31_26|31_27|31_30|32_26|33_49] [32_26-snapshot]");
     checkNativeSave(nativeFixture({}), false);
     if (count == 2)

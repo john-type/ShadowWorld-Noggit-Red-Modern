@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,9 @@ namespace Noggit::Formats::ADT
     std::vector<std::uint8_t> const& updatedRoot;
     std::vector<std::uint8_t> const& updatedLod;
   };
+
+  // ROOT half-cell coordinates, including outer vertices on ADT borders.
+  using TerrainLodAnchors = std::set<std::array<int, 2>>;
 
   // Updates Retail LOD terrain heights, cuts current ROOT holes and fills LOD
   // openings that are solid in ROOT. The reference root determines orientation and
@@ -92,6 +96,8 @@ namespace Noggit::Formats::ADT
       bool force_refinement = false,
       bool preserve_native_samples = false,
       bool defer_shared_border_validation = false,
-      std::vector<std::array<int, 2>>* changed_lod_borders = nullptr);
+      std::vector<std::array<int, 2>>* changed_lod_borders = nullptr,
+      TerrainLodAnchors const* forced_anchors = nullptr,
+      TerrainLodAnchors* retained_anchors = nullptr);
   };
 }

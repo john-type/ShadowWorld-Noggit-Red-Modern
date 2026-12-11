@@ -18,6 +18,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace math
@@ -109,6 +110,7 @@ public:
 	void CropWater();
   bool saveTile(World* world, derived_save_policy derived = derived_save_policy::rebuild,
                 Noggit::Formats::ADT::ForeverSaveBatch* batch = nullptr);
+  static void captureForeverSaveFailure(std::vector<MapTile*> const& tiles, std::string_view reason);
   std::string const& lastSaveFailure() const { return _last_save_failure; }
   bool validateForeverObjectEdits(World const* world);
   void completeForeverSave();

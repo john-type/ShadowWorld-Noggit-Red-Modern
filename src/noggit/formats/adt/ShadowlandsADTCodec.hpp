@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <set>
 #include <utility>
 #include <string>
@@ -16,6 +17,7 @@
 #include <map>
 #include <noggit/map_enums.hpp>
 #include "RetailObjectTransfer.hpp"
+#include "TerrainLodUpdater.hpp"
 
 namespace Noggit::Formats::ADT
 {
@@ -75,10 +77,25 @@ namespace Noggit::Formats::ADT
 
   using ForeverExportFiles = std::vector<std::pair<std::string, std::vector<std::uint8_t>>>;
 
+  using ForeverTerrainBorderValidator =
+    std::function<void(ForeverExportFiles const&, std::vector<std::array<int, 2>> const&)>;
+
+  struct ForeverStagedTerrainLod
+  {
+    std::string rootPath, lodPath;
+    std::vector<std::uint8_t> originalRoot, originalLod;
+    std::vector<std::array<int, 2>> borderDirections;
+    TerrainLodAnchors retainedAnchors;
+    std::optional<std::array<float, 2>> objectEnvelope;
+    ForeverTerrainBorderValidator validateBorders;
+    bool deferSharedBorder = false;
+  };
+
   struct ForeverSaveBatch
   {
     ForeverExportFiles files;
     std::vector<std::function<void(ForeverExportFiles const&)>> validateTerrainBorders;
+    std::vector<ForeverStagedTerrainLod> terrainRevisions;
   };
 
   struct ForeverSaveOptions
@@ -91,7 +108,7 @@ namespace Noggit::Formats::ADT
     using HorizonFiles = ForeverExportFiles;
     std::function<HorizonFiles(std::vector<std::uint8_t> const&,
                                std::vector<std::uint8_t> const&, bool, bool)> prepare_horizon;
-    std::function<void(ForeverExportFiles const&, std::vector<std::array<int, 2>> const&)> validate_terrain_borders;
+    ForeverTerrainBorderValidator validate_terrain_borders;
     ForeverSaveBatch* batch = nullptr;
   };
 
@@ -109,6 +126,10 @@ namespace Noggit::Formats::ADT
     // ROOT, TEX0 and OBJ0 are required for the current Shadowlands terrain
     // pipeline; OBJ1 and LOD are retained when present.
     [[nodiscard]] static ShadowlandsADTBackingStore loadBackingStore(std::string const& root_path);
+
+    // Height-only replay record for a failed local or multi-tile export.
+    [[nodiscard]] static std::string snapshotForeverTerrain(std::string const& root_path,
+                                                           ForeverHeightEdits const& edits);
 
     // Retail only. Rebuilds LOD and OBJ1 liquid data from the saved ROOT/OBJ1;
     // ROOT/TEX0/OBJ0 are not written.

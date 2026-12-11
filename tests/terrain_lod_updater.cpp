@@ -1,5 +1,6 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
+#include <noggit/formats/adt/TerrainLodAnchorPlan.hpp>
 #include <noggit/formats/adt/ForeverLiquidFootprint.hpp>
 #include <noggit/formats/adt/ForeverTerrainDiagnostic.hpp>
 #include <noggit/formats/adt/ForeverTerrainSeam.hpp>
@@ -25,6 +26,37 @@ using Noggit::Formats::ADT::TerrainLodLayout;
 namespace
 {
   void require(bool ok, char const* message) { if (!ok) throw std::runtime_error(message); }
+
+  void curtain_resegmentation_tests()
+  {
+    using namespace Noggit::Formats::ADT::ForeverTerrainSeam::detail;
+    auto const faces = [](unsigned first, unsigned last, float a, float b) {
+      SkirtPoint const a_top{{0, 2 * first}, a, false}, a_bottom{{0, 2 * first}, a - 32, true};
+      SkirtPoint const b_top{{0, 2 * last}, b, false}, b_bottom{{0, 2 * last}, b - 32, true};
+      return std::array{Skirt{a_top, a_bottom, b_top}, Skirt{b_top, a_bottom, b_bottom}};
+    };
+    Border original, subdivided, edited;
+    auto const stock = faces(8, 16, 72, 64);
+    original.skirt.assign(stock.begin(), stock.end());
+    auto const first_half = faces(8, 12, 72, 68), second_half = faces(12, 16, 68, 64);
+    subdivided.skirt.assign(first_half.begin(), first_half.end());
+    subdivided.skirt.insert(subdivided.skirt.end(), second_half.begin(), second_half.end());
+    std::bitset<side> affected;
+    mark_skirt_changes(original, subdivided, {-1,0}, affected);
+    require(affected.none(), "An exact affine skirt subdivision incorrectly requested wet seam validation.");
+
+    auto const moved = faces(12, 16, 68, 65);
+    edited.skirt.assign(first_half.begin(), first_half.end());
+    edited.skirt.insert(edited.skirt.end(), moved.begin(), moved.end());
+    mark_skirt_changes(subdivided, edited, {-1,0}, affected);
+    require(affected.count() == 5 && affected.test(12) && affected.test(16) && !affected.test(11),
+            "A changed skirt segment affected cells beyond its real affine contact.");
+
+    auto reversed = stock;
+    std::swap(reversed[1][1], reversed[1][2]);
+    require(!read_curtain(reversed, {-1,0}, 8, 16), "A malformed native skirt with mixed winding was accepted.");
+  }
+
   void put(Bytes& b, std::size_t p, std::uint32_t value)
   {
     for (int i = 0; i < 4; ++i) b.at(p + i) = static_cast<std::uint8_t>(value >> (8 * i));
@@ -1300,6 +1332,195 @@ namespace
                         "Preserving native liquid would leave no authored height change in the terrain LOD.");
   }
 
+  // Independently intersect the west-edge skirt triangles with a line at y.
+  // In the projection onto that edge, intersections occur at triangle sides.
+  std::optional<std::array<double, 2>> fixtureWestSkirtSpan(Bytes const& bytes, unsigned level, double y)
+  {
+    auto const heights = body_offset(bytes, "MLVH");
+    auto const mapping = body_offset(bytes, "MLSI");
+    auto const indices = body_offset(bytes, "MLVI");
+    auto const range = body_offset(bytes, "MLLL") + level * 20;
+    auto const count = get(bytes, range + 12), first = get(bytes, range + 16);
+    require(count % 3 == 0 && (std::size_t{first} + count) * 2 <= get(bytes, indices - 4),
+            "Invalid fixture skirt range");
+    auto const at = [&bytes](std::size_t i) { return unsigned(bytes.at(i)) | (unsigned(bytes.at(i + 1)) << 8); };
+    struct Point { unsigned x, y; double z; };
+    std::optional<std::array<double, 2>> span;
+    auto const include = [&span](double z) {
+      if (span) *span = {std::min((*span)[0], z), std::max((*span)[1], z)};
+      else span = {z, z};
+    };
+    for (std::size_t face = first; face < std::size_t{first} + count; face += 3)
+    {
+      std::array<Point, 3> points{};
+      for (unsigned corner = 0; corner < 3; ++corner)
+      {
+        auto const id = at(indices + 2 * (face + corner));
+        require(4 * id < get(bytes, heights - 4), "Fixture skirt points outside MLVH");
+        if (id >= native_grid_vertices)
+          require(2 * (id - native_grid_vertices) < get(bytes, mapping - 4), "Fixture skirt points outside MLSI");
+        auto const top = id < native_grid_vertices ? id : at(mapping + 2 * (id - native_grid_vertices));
+        points[corner] = {top % 129, top / 129, fixtureFloat(bytes, heights + 4 * id)};
+        if (top >= 129 * 129) points[corner].x = 1; // An interior sample is outside the west edge.
+      }
+      if (std::ranges::any_of(points, [](Point p) { return p.x != 0; })) continue;
+      for (unsigned edge = 0; edge < 3; ++edge)
+      {
+        auto const a = points[edge], b = points[(edge + 1) % 3];
+        if (y < std::min(a.y, b.y) || y > std::max(a.y, b.y)) continue;
+        if (a.y == b.y)
+        {
+          include(a.z);
+          include(b.z);
+        }
+        else include(a.z + (b.z - a.z) * ((y - a.y) / (double(b.y) - a.y)));
+      }
+    }
+    return span;
+  }
+
+  void windowsSkirtStrokeFixture(Bytes const& native_root, Bytes const& native_lod, std::istream& capture)
+  {
+    namespace Diagnostic = Noggit::Formats::ADT::ForeverTerrainDiagnostic;
+    auto const edited = Diagnostic::replay(native_root, native_lod, capture);
+    auto const alignment = TerrainLodUpdater::inspectReference(native_root, native_lod).unique_layout;
+    require(alignment == TerrainLodLayout::YOuterZeroCorner, "The exact skirt stroke requires stock 32,26 alignment");
+
+    std::map<std::size_t, std::array<float, 2>> authored;
+    unsigned height_changes = 0, relative_changes = 0, encoding_changes = 0, rebases = 0;
+    for (auto const& chunk : fixtureChunks(native_root, 0, native_root.size()))
+    {
+      if (chunk.tag != "MCNK") continue;
+      auto const cx = get(native_root, chunk.body + 4), cy = get(native_root, chunk.body + 8);
+      auto const before_base = fixtureFloat(native_root, chunk.body + 112);
+      auto const after_base = fixtureFloat(edited, chunk.body + 112);
+      rebases += get(native_root, chunk.body + 112) != get(edited, chunk.body + 112);
+      for (auto const& part : fixtureChunks(native_root, chunk.body + 128, chunk.body + chunk.size))
+      {
+        if (part.tag != "MCVT") continue;
+        for (unsigned row = 0, v = 0; row < 17; ++row)
+          for (unsigned col = 0; col < (row % 2 ? 8 : 9); ++col, ++v)
+          {
+            auto const offset = part.body + v * 4;
+            auto const before = before_base + fixtureFloat(native_root, offset);
+            auto const after = after_base + fixtureFloat(edited, offset);
+            auto const changed_offset = get(native_root, offset) != get(edited, offset);
+            relative_changes += changed_offset;
+            encoding_changes += changed_offset && before == after;
+            if (before == after) continue;
+            ++height_changes;
+            auto const index = brushLodIndex(cx * 16 + 2 * col + (row % 2), cy * 16 + row, *alignment);
+            auto const [it, inserted] = authored.emplace(index, std::array{before, after});
+            require(inserted || (it->second[0] == before && it->second[1] == after),
+                    "Duplicate authored heights disagree in the exact skirt capture");
+          }
+      }
+    }
+    require(height_changes == 198 && relative_changes == 316 && encoding_changes == 118 && rebases == 2
+         && authored.size() == 178, "The skirt fixture did not reconstruct all captured native height records");
+    auto check_copies = [&](unsigned y, float original, float expected) {
+      auto const old = fixtureCornerCopies(native_root, 0, y), updated = fixtureCornerCopies(edited, 0, y);
+      require(old.size() == 2 && updated.size() == 2, "Expected both native copies of the boundary vertex");
+      for (auto const copy : old)
+        require(copy.base + fixtureFloat(native_root, copy.offset) == original, "Wrong captured prior boundary height");
+      for (auto const copy : updated)
+        require(copy.base + fixtureFloat(edited, copy.offset) == expected, "The captured boundary heights differ");
+    };
+    check_copies(88, 29.58308219909668f, 58.62283706665039f);
+    check_copies(96, 31.186092376708984f, 31.270803451538086f);
+
+    using Noggit::Formats::ADT::ForeverTerrainSeam::detail::Point;
+    using Noggit::Formats::ADT::ForeverTerrainSeam::detail::contains_projection;
+    constexpr std::array stock_skirt{Point{0, 192}, Point{0, 192}, Point{0, 256}};
+    for (unsigned row = 86; row <= 93; ++row)
+      require(!contains_projection(stock_skirt, Point{0, 2 * row}),
+              "The skirt diagnostic included collinear terrain beyond the actual projected segment");
+    require(contains_projection(stock_skirt, Point{0, 192}) && contains_projection(stock_skirt, Point{0, 254})
+         && contains_projection(stock_skirt, Point{0, 256}) && !contains_projection(stock_skirt, Point{2, 254}),
+            "The skirt diagnostic did not include its exact segment and endpoints");
+
+    auto const root_neighbors = TerrainLodUpdater::changedApronNeighbors(native_root, edited);
+    require(std::ranges::find(root_neighbors, std::array{-1, 0}) != root_neighbors.end(),
+            "The exact capture must still schedule the western peer");
+    std::string diagnostics;
+    auto const build = [&](Bytes const& before, Bytes const& lod_before, Bytes const& after) {
+      return TerrainLodUpdater::update(before, lod_before, after, &diagnostics, false, true, true);
+    };
+    using Noggit::Formats::ADT::TerrainLodAnchors;
+    TerrainLodAnchors held;
+    auto const saved = TerrainLodUpdater::update(native_root, native_lod, edited, &diagnostics, false, true, true,
+                                                 nullptr, nullptr, &held);
+    constexpr auto anchor = 96 * 129u;
+    auto const old_samples = body_offset(native_lod, "MLVH");
+    require(held == TerrainLodAnchors{{0, 192}} && diagnostics.find("constrained native LOD anchors=1;") != std::string::npos,
+            "The exact skirt stroke must report its retained coarse anchor");
+    auto check_saved = [&](Bytes const& candidate, bool undone) {
+      require(nonTerrainLod(candidate) == nonTerrainLod(native_lod), "A skirt edit changed native liquid or opaque LOD data");
+      auto const samples = body_offset(candidate, "MLVH");
+      for (std::size_t i = 0; i < native_grid_vertices; ++i)
+      {
+        auto const edit = authored.find(i);
+        // Undo restores the former ROOT height at each edited sample. In this
+        // stock tile some original derived samples differ from their ROOT.
+        auto const expected = i == anchor || edit == authored.end() ? get(native_lod, old_samples + 4 * i)
+          : std::bit_cast<std::uint32_t>(edit->second[undone ? 0 : 1]);
+        if (get(candidate, samples + 4 * i) != expected)
+          throw std::runtime_error("The skirt stroke lost an unrelated or authored MLVH sample at index "
+                                   + std::to_string(i) + (undone ? " on undo." : " on save."));
+      }
+      // Check both rails throughout the specific protected intervals of the
+      // original regression. Stock LOD 3 deliberately has no skirt list.
+      for (unsigned level = 0; level < 4; ++level)
+        for (auto const y : {126., 126.5, 127., 127.5, 128.})
+        {
+          auto const before = fixtureWestSkirtSpan(native_lod, level, y);
+          auto const after = fixtureWestSkirtSpan(candidate, level, y);
+          require(before.has_value() == (level < 3) && after == before,
+                  "The skirt stroke displaced a protected upper or lower rail");
+          if (before)
+            require((*before)[1] - (*before)[0] == 32., "The protected stock skirt spans a different vertical depth");
+        }
+      check_bounds(candidate);
+    };
+    check_saved(saved, false);
+    constexpr std::array limits{8., 4., 2., 1.};
+    for (unsigned level = 0; level < limits.size(); ++level)
+      for (auto const& [index, heights] : authored)
+      {
+        auto const center = index >= 129 * 129;
+        auto const grid = center ? index - 129 * 129 : index;
+        auto const stride = center ? 128 : 129;
+        auto const shift = center ? 0.5 : 0.;
+        auto const expected = double(heights[1]) - fixtureFloat(native_lod, old_samples + 4 * index);
+        auto const observed = fixtureLodHeight(saved, level, grid % stride + shift, grid / stride + shift, &native_lod);
+        require(std::abs(expected - observed) <= limits[level] + 1e-7,
+                "A skirt-constrained terrain face exceeds its original LOD approximation tolerance");
+      }
+    require(build(native_root, native_lod, edited) == saved && build(edited, saved, edited) == saved,
+            "The skirt stroke is not deterministic or the saved tile drifted without an edit");
+    auto const undone = build(edited, saved, native_root);
+    check_saved(undone, true);
+    check_saved(build(native_root, undone, edited), false);
+
+    auto const refusal = [](auto const& attempt) {
+      try { attempt(); }
+      catch (std::runtime_error const& error) { return std::string{error.what()}; }
+      throw std::runtime_error("The excessive native LOD anchor unexpectedly passed validation");
+    };
+    auto const forced_report = refusal([&] {
+      TerrainLodAnchors const excessive_force{{0, 180}}; // The center lift exceeds 42 yards.
+      (void)TerrainLodUpdater::update(native_root, native_lod, edited, nullptr, false, true, true,
+                                      nullptr, &excessive_force);
+    });
+    require(forced_report.find("exceeds the existing height error budget") != std::string::npos, forced_report.c_str());
+    auto excessive = edited;
+    for (auto const copy : fixtureCornerCopies(edited, 0, 96))
+      putf(excessive, copy.offset, 33.270803451538086f - copy.base);
+    auto const geometry_report = refusal([&] { (void)build(native_root, native_lod, excessive); });
+    require(geometry_report.starts_with("Terrain LOD changes would reach native liquid coverage")
+         && geometry_report.find("LOD 0 proposed triangle #12384(0,96)") != std::string::npos, geometry_report.c_str());
+  }
+
   std::uint8_t fixtureRleValue(Bytes const& bytes, std::size_t cursor, std::size_t length, std::size_t index)
   {
     auto const end = cursor + length;
@@ -1883,23 +2104,35 @@ int main(int argc, char** argv)
         throw std::runtime_error("Expected a border direction component of -1, 0, or 1.");
       };
       int const dx = direction(argv[8]), dz = direction(argv[9]);
-      auto const original = read(argv[2]), lod = read(argv[3]);
-      auto const peer = read(argv[5]), peer_lod = read(argv[6]);
+      using Noggit::Formats::ADT::TerrainLodAnchors;
+      auto const original = std::array{read(argv[2]), read(argv[5])};
+      auto const lod = std::array{read(argv[3]), read(argv[6])};
       namespace Diagnostic = Noggit::Formats::ADT::ForeverTerrainDiagnostic;
-      auto const reconstruct = [](Bytes const& root, Bytes const& native_lod, char const* filename) {
-        std::ifstream stream(filename);
+      std::array<Bytes, 2> edited, candidates;
+      std::array<bool, 2> check_border{};
+      for (std::size_t tile = 0; tile < edited.size(); ++tile)
+      {
+        std::ifstream stream(argv[4 + 3 * tile]);
         require(bool(stream), "Cannot open the paired terrain snapshot.");
-        auto edited = Diagnostic::replay(root, native_lod, stream, true);
-        bool const check_border = !TerrainLodUpdater::changedApronNeighbors(root, edited).empty();
-        auto built = TerrainLodUpdater::update(root, native_lod, edited, nullptr, false, true, check_border);
-        return std::pair{std::move(edited), std::move(built)};
+        edited[tile] = Diagnostic::replay(original[tile], lod[tile], stream, true);
+        check_border[tile] = !TerrainLodUpdater::changedApronNeighbors(original[tile], edited[tile]).empty();
+      }
+      auto const rebuild = [&](std::size_t tile, TerrainLodAnchors const& forced) {
+        TerrainLodAnchors retained;
+        candidates[tile] = TerrainLodUpdater::update(original[tile], lod[tile], edited[tile], nullptr, false, true,
+          check_border[tile], nullptr, &forced, &retained);
+        return retained;
       };
-      auto const [edited, edited_lod] = reconstruct(original, lod, argv[4]);
-      auto const [peer_edited, peer_edited_lod] = reconstruct(peer, peer_lod, argv[7]);
-      std::cout << "Rebuilt LOD fingerprints " << Diagnostic::checksum(edited_lod)
-                << ' ' << Diagnostic::checksum(peer_edited_lod) << '\n';
-      TerrainLodUpdater::verifySharedBorder({original, lod, edited, edited_lod},
-                                           {peer, peer_lod, peer_edited, peer_edited_lod}, dx, dz);
+      std::vector<TerrainLodAnchors> const retained{rebuild(0, {}), rebuild(1, {})};
+      auto const neighbor = [&](std::size_t tile, int x, int z) -> std::optional<std::size_t> {
+        int const sign = tile ? -1 : 1;
+        return x == dx * sign && z == dz * sign ? std::optional<std::size_t>{1 - tile} : std::nullopt;
+      };
+      Noggit::Formats::ADT::coordinateTerrainLodAnchors(retained, neighbor, rebuild);
+      std::cout << "Rebuilt LOD fingerprints " << Diagnostic::checksum(candidates[0])
+                << ' ' << Diagnostic::checksum(candidates[1]) << '\n';
+      TerrainLodUpdater::verifySharedBorder({original[0], lod[0], edited[0], candidates[0]},
+                                           {original[1], lod[1], edited[1], candidates[1]}, dx, dz);
       std::cout << "PASS: the captured edit satisfies Forever terrain border validation.\n";
       return 0;
     }
@@ -1924,6 +2157,15 @@ int main(int argc, char** argv)
       std::cout << "PASS: exact 276-edit Windows stroke replay, save, reopen, undo, and redo.\n";
       return 0;
     }
+    if (argc > 1 && std::string_view{argv[1]} == "--windows-skirt-stroke-fixture")
+    {
+      require(argc == 5, "Usage: terrain_lod_updater --windows-skirt-stroke-fixture ROOT LOD SNAPSHOT");
+      std::ifstream capture(argv[4]);
+      require(bool(capture), "Cannot open the exact Windows skirt stroke snapshot.");
+      windowsSkirtStrokeFixture(read(argv[2]), read(argv[3]), capture);
+      std::cout << "PASS: exact 198-edit Windows skirt stroke replay, locally validated save, reopen, undo, and redo.\n";
+      return 0;
+    }
     if (argc > 1 && std::string_view{argv[1]} == "--paired-seam-fixture")
     {
       require(argc == 4, "Usage: terrain_lod_updater --paired-seam-fixture TILE_DIRECTORY PENDING_CAPTURE");
@@ -1940,6 +2182,7 @@ int main(int argc, char** argv)
       std::cout << "PASS: stock Forever 71037 Azeroth " << fixture.displayName() << " wet-tile terrain preservation.\n";
       return 0;
     }
+    curtain_resegmentation_tests();
     replay_snapshot_tests();
     reference_tests();
     for (int layout = 0; layout < 4; ++layout)

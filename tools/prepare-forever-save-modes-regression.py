@@ -31,6 +31,8 @@ def main():
     alpha = read("Alphamap.cpp")
     action = read("Action.cpp")
     world = read("World.cpp")
+    terrain_tool = extract(read("ui/TerrainTool.cpp"), "    void TerrainTool::changeTerrain", "    void TerrainTool::moveVertices")
+    terrain_tool = terrain_tool.replace("TerrainTool::changeTerrain", "TerrainToolFixture::changeTerrain", 1)
     render = extract(
         read("rendering/TileRender.cpp"),
         "    // grow the alphamap array",
@@ -75,12 +77,16 @@ def main():
         extract(tile, "bool MapTile::GetVertex(", "void MapTile::getVertexInternal("),
         terrain_ranges,
         extract(world, "bool World::GetVertex(", "void World::changeShader("),
+        extract(world, "void World::move_model(", "void World::move_selected_models(glm::vec3 const&"),
+        extract(world, "void World::changeObjectsWithTerrain(", "MapChunk* World::loadedForeverTerrainChunk("),
         extract(world, "MapChunk* World::loadedForeverTerrainChunk(", "std::vector<selected_object_type> World::getObjectsInRange("),
+        extract(world, "std::vector<selected_object_type> World::getObjectsInRange(", "void World::flattenTerrain("),
         extract(world, "void World::flattenTerrain(", "std::vector<std::pair<SceneObject*, float>> World::getObjectsGroundDistance("),
         extract(world, "void World::blurTerrain(", "void World::recalc_norms "),
         extract(chunk, "bool MapChunk::GetVertex(", "void MapChunk::getVertexInternal("),
         extract(chunk, "bool MapChunk::changeTerrain(", "bool MapChunk::ChangeMCCV("),
         extract(chunk, "bool MapChunk::flattenTerrain(", "auto MapChunk::stamp("),
+        terrain_tool,
         extract(chunk, "int MapChunk::addTexture(", "bool MapChunk::switchTexture("),
         extract(chunk, "void MapChunk::requeueChunkUpdate(", "bool MapChunk::doodadMappingNeedsUpdate()"),
         chunk[chunk.index("void MapChunk::endChunkUpdates()"):],

@@ -370,6 +370,13 @@ bool MapIndex::saveForeverLoadedTiles(World* world, derived_save_policy derived,
   using namespace Noggit::Formats::ADT;
   ForeverSaveBatch batch;
   std::vector<MapTile*> processed;
+  auto const capture_failure = [&] {
+    std::vector<MapTile*> pending;
+    for (auto* tile : loaded_tiles())
+      if (tile->hasPendingForeverEdits()) pending.push_back(tile);
+    MapTile::captureForeverSaveFailure(pending, _last_save_failure);
+    return false;
+  };
   for (auto* tile : loaded_tiles())
   {
     if (only_tile && tile != only_tile) continue;
@@ -384,16 +391,16 @@ bool MapIndex::saveForeverLoadedTiles(World* world, derived_save_policy derived,
     if (!tile->saveTile(world, derived, &batch))
     {
       _last_save_failure = tile->lastSaveFailure();
-      return false;
+      return capture_failure();
     }
     processed.push_back(tile);
   }
-  if (!canSaveForeverCoverage(world)) return false;
+  if (!canSaveForeverCoverage(world)) return capture_failure();
   for (auto* tile : processed)
     if (!tile->validateForeverObjectEdits(world))
     {
       _last_save_failure = tile->lastSaveFailure();
-      return false;
+      return capture_failure();
     }
   try
   {
@@ -404,7 +411,7 @@ bool MapIndex::saveForeverLoadedTiles(World* world, derived_save_policy derived,
   {
     _last_save_failure = error.what();
     LogError << "[ADT Save] " << _last_save_failure << std::endl;
-    return false;
+    return capture_failure();
   }
   for (auto* tile : processed)
   {

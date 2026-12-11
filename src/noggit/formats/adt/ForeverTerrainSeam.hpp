@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <iterator>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -139,6 +140,7 @@ namespace Noggit::Formats::ADT::ForeverTerrainSeam
     {
       Point position;
       float height;
+      bool lower;
       auto operator<=>(SkirtPoint const&) const = default;
     };
 
@@ -168,6 +170,69 @@ namespace Noggit::Formats::ADT::ForeverTerrainSeam
       [[nodiscard]] unsigned along(Point p) const { return (dx ? p.y : p.x) / 2; }
     };
 
+    inline constexpr std::array<Direction, 4> sides{{{-1,0},{1,0},{0,-1},{0,1}}};
+
+    template<class XY>
+    bool contains_projection(std::array<XY, 3> const& points, XY p)
+    {
+      auto const& [a,b,c] = points;
+      auto cross = [](XY u, XY v, XY q) {
+        return (std::int64_t(v.x) - u.x) * (std::int64_t(q.y) - u.y)
+             - (std::int64_t(v.y) - u.y) * (std::int64_t(q.x) - u.x);
+      };
+      if (auto const area = cross(a,b,c); area)
+      {
+        int const sign = area > 0 ? 1 : -1;
+        return sign * cross(a,b,p) >= 0 && sign * cross(b,c,p) >= 0 && sign * cross(c,a,p) >= 0;
+      }
+      return p.x >= std::min({a.x,b.x,c.x}) && p.x <= std::max({a.x,b.x,c.x})
+          && p.y >= std::min({a.y,b.y,c.y}) && p.y <= std::max({a.y,b.y,c.y})
+          && !cross(a,b,p) && !cross(b,c,p) && !cross(c,a,p);
+    }
+
+    struct Curtain
+    {
+      Segment top, bottom;
+      int winding;
+    };
+
+    // A native curtain is two consistently wound triangles with one
+    // straight upper rail, and one lower rail reached through MLSI.
+    inline std::optional<Curtain> read_curtain(std::span<Skirt const> faces, Direction direction,
+                                               unsigned first, unsigned last)
+    {
+      if (faces.size() != 2 || first >= last || last > side) return std::nullopt;
+      std::array<std::optional<float>, 4> corners;
+      std::array<unsigned, 2> masks{};
+      std::array<int, 2> windings{};
+      for (unsigned i = 0; i < faces.size(); ++i)
+      {
+        std::array<int, 3> coordinates{};
+        std::array<double, 3> heights{};
+        for (unsigned j = 0; j < faces[i].size(); ++j)
+        {
+          auto const& p = faces[i][j];
+          auto const along = direction.along(p.position);
+          if (!std::isfinite(p.height) || !direction.contains(p.position) || ((p.position.x | p.position.y) & 1)
+              || (along != first && along != last)) return std::nullopt;
+          auto const corner = 2 * (along == last) + p.lower;
+          if (corners[corner] && *corners[corner] != p.height) return std::nullopt;
+          corners[corner] = p.height;
+          masks[i] |= 1u << corner;
+          coordinates[j] = static_cast<int>(along);
+          heights[j] = p.height;
+        }
+        auto const area = (coordinates[1] - coordinates[0]) * (heights[2] - heights[0])
+                        - (coordinates[2] - coordinates[0]) * (heights[1] - heights[0]);
+        windings[i] = (area > 0) - (area < 0);
+      }
+      auto const diagonal = masks[0] & masks[1];
+      if ((masks[0] | masks[1]) != 15 || (diagonal != 6 && diagonal != 9) || !windings[0]
+          || windings[0] != windings[1] || *corners[0] <= *corners[1] || *corners[2] <= *corners[3])
+        return std::nullopt;
+      return Curtain{{first,last,*corners[0],*corners[2]}, {first,last,*corners[1],*corners[3]}, windings[0]};
+    }
+
     inline Border read_border(Mesh const& mesh, unsigned layout, unsigned level, Direction direction)
     {
       Border result;
@@ -188,11 +253,12 @@ namespace Noggit::Formats::ADT::ForeverTerrainSeam
             points[v] = root_point(base, layout);
             if (direction.contains(points[v])) ++touches;
           }
-          if (!touches) continue;
+          if (!touches && !skirt) continue;
           if (skirt)
           {
-            auto face = Skirt{{{points[0], mesh.height(vertices[0])}, {points[1], mesh.height(vertices[1])},
-                                {points[2], mesh.height(vertices[2])}}};
+            Skirt face{};
+            for (unsigned v = 0; v < vertices.size(); ++v)
+              face[v] = {points[v], mesh.height(vertices[v]), vertices[v] >= terrain_vertices};
             std::rotate(face.begin(), std::min_element(face.begin(), face.end()), face.end());
             result.skirt.push_back(face);
           }
@@ -284,27 +350,25 @@ namespace Noggit::Formats::ADT::ForeverTerrainSeam
       return sum.zero();
     }
 
-    inline void mark_skirt_changes(Border const& before, Border const& after, Direction direction,
-                                   std::bitset<side>& changed)
+    inline void mark_unverified_skirt_changes(Border const& before, Border const& after, Direction direction,
+                                              std::bitset<side>& changed)
     {
-      if (before.skirt == after.skirt) return;
-      if (direction.diagonal())
-      {
-        changed.set(0);
-        return;
-      }
       std::vector<Skirt> difference;
       std::set_symmetric_difference(before.skirt.begin(), before.skirt.end(), after.skirt.begin(), after.skirt.end(),
                                     std::back_inserter(difference));
       for (auto const& face : difference)
       {
         auto first = side, last = 0u;
+        bool touches = false;
         for (auto const& p : face)
           if (direction.contains(p.position))
           {
+            touches = true;
             first = std::min(first, direction.along(p.position));
             last = std::max(last, direction.along(p.position));
           }
+        if (!touches) continue;
+        if (direction.diagonal()) { changed.set(0); return; }
         for (auto cell = first ? first - 1 : first; cell <= std::min(last, side - 1); ++cell) changed.set(cell);
       }
     }
@@ -331,9 +395,99 @@ namespace Noggit::Formats::ADT::ForeverTerrainSeam
       return a == b || (a.last && b.last && exact_zero(position, {{a}, {b, true}}));
     }
 
+    inline bool same_curtain(Curtain const* before, Curtain const* after, unsigned first, unsigned last)
+    {
+      if (!before || !after) return before == after;
+      return before->winding == after->winding
+          && same_height(first, before->top, after->top) && same_height(last, before->top, after->top)
+          && same_height(first, before->bottom, after->bottom) && same_height(last, before->bottom, after->bottom);
+    }
+
+    struct CurtainCoverage
+    {
+      std::vector<Curtain> strips;
+      std::array<std::array<unsigned, side>, 4> cover{};
+
+      [[nodiscard]] Curtain const* at(unsigned edge, unsigned section) const
+      {
+        auto const index = cover[edge][section];
+        return index ? &strips[index - 1] : nullptr;
+      }
+    };
+
+    inline std::optional<CurtainCoverage> read_curtain_coverage(std::vector<Skirt> const& faces)
+    {
+      std::map<std::array<unsigned, 3>, std::vector<Skirt>> groups;
+      for (auto const& face : faces)
+      {
+        auto const found = std::find_if(sides.begin(), sides.end(), [&](Direction direction) {
+          return std::all_of(face.begin(), face.end(), [&](SkirtPoint const& p) { return direction.contains(p.position); });
+        });
+        if (found == sides.end()) return std::nullopt;
+        auto const [first,last] = std::minmax({found->along(face[0].position), found->along(face[1].position),
+                                               found->along(face[2].position)});
+        if (first == last) return std::nullopt;
+        groups[{static_cast<unsigned>(found - sides.begin()), first, last}].push_back(face);
+      }
+
+      CurtainCoverage result;
+      for (auto const& [key, quad] : groups)
+      {
+        auto const [edge,first,last] = key;
+        auto const strip = read_curtain(quad, sides[edge], first, last);
+        if (!strip) return std::nullopt;
+        result.strips.push_back(*strip);
+        for (auto section = first; section < last; ++section)
+        {
+          auto& index = result.cover[edge][section];
+          if (index) return std::nullopt;
+          index = static_cast<unsigned>(result.strips.size());
+        }
+      }
+      return result;
+    }
+
+    inline void mark_skirt_changes(Border const& before, Border const& after, Direction direction,
+                                   std::bitset<side>& changed)
+    {
+      if (before.skirt == after.skirt) return;
+      auto const old = read_curtain_coverage(before.skirt), current = read_curtain_coverage(after.skirt);
+      if (!old || !current)
+      {
+        mark_unverified_skirt_changes(before, after, direction, changed);
+        return;
+      }
+      auto endpoint_changed = [&](unsigned edge, unsigned end) {
+        auto const section = std::min(end, side - 1);
+        return !same_curtain(old->at(edge, section), current->at(edge, section), end, end);
+      };
+      auto const x_edge = direction.dx > 0 ? 1u : 0u;
+      auto const z_edge = direction.dz > 0 ? 3u : 2u;
+      auto const x_corner = direction.dx > 0 ? side : 0u;
+      auto const z_corner = direction.dz > 0 ? side : 0u;
+      if (direction.diagonal())
+      {
+        if (endpoint_changed(x_edge, z_corner) || endpoint_changed(z_edge, x_corner)) changed.set(0);
+        return;
+      }
+      auto const edge = direction.dx ? x_edge : z_edge;
+      for (unsigned cell = 0; cell < side; ++cell)
+      {
+        auto const first = same_curtain(old->at(edge, cell), current->at(edge, cell), cell, cell);
+        auto const last = same_curtain(old->at(edge, cell), current->at(edge, cell), cell + 1, cell + 1);
+        if (!first || !last) changed.set(cell);
+        if (!first && cell) changed.set(cell - 1);
+        if (!last && cell + 1 < side) changed.set(cell + 1);
+      }
+      if (direction.dx ? endpoint_changed(2, x_corner) : endpoint_changed(0, z_corner)) changed.set(0);
+      if (direction.dx ? endpoint_changed(3, x_corner) : endpoint_changed(1, z_corner)) changed.set(side - 1);
+    }
+
     inline bool changed_border(Border const& before, Border const& after, Direction direction)
     {
-      if (before.skirt != after.skirt) return true;
+      std::bitset<side> skirts;
+      mark_skirt_changes(before, after, direction, skirts);
+      if (skirts.any()) return true;
       if (direction.diagonal())
         return before.corner_visible != after.corner_visible || before.corner_height != after.corner_height;
       for (unsigned cell = 0; cell < side; ++cell)

@@ -7,6 +7,7 @@
 #include <noggit/formats/adt/RetailObjectTables.hpp>
 #include <noggit/formats/adt/RetailObjectTransfer.hpp>
 #include <noggit/formats/adt/RetailRootLayout.hpp>
+#include <noggit/formats/adt/TerrainLodAnchorPlan.hpp>
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
 #include <noggit/formats/adt/RetailLiquidLod.hpp>
 #include <noggit/formats/RetailWorldTables.hpp>
@@ -33,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cmath>
 #include <cstring>
@@ -1355,7 +1357,13 @@ namespace Noggit::Formats::ADT
         throw std::runtime_error("Invalid bounds for edited Forever placement " + std::to_string(uid));
       ENTRY_MODF world{};
       world.extents = {glm::vec3(e[0], e[1], e[2]), glm::vec3(e[3], e[4], e[5])};
-      return map_object_extent(world);
+      auto extent = map_object_extent(world);
+      // Native Forever MLDX/MLMX store the longest full axis as object size.
+      extent.radius = std::max({extent.max[0] - extent.min[0], extent.max[1] - extent.min[1],
+                                extent.max[2] - extent.min[2]});
+      if (!std::isfinite(extent.radius))
+        throw std::runtime_error("Invalid LOD size for edited Forever placement " + std::to_string(uid));
+      return extent;
     }
 
     template<typename Entry>
@@ -1802,11 +1810,10 @@ namespace Noggit::Formats::ADT
 
     std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> forever_objects_for_save(
       ShadowlandsADTBackingStore const& backing, std::vector<std::uint8_t> const& legacy,
-      ForeverSaveOptions const& options, std::set<std::uint32_t>* changed_placements = nullptr)
+      ForeverSaveOptions const& options)
     {
       auto const& original = backing.part(ShadowlandsADTPart::Obj0).bytes;
       auto const& original_lod = backing.part(ShadowlandsADTPart::Obj1).bytes;
-      if (changed_placements) changed_placements->clear();
       if (options.object_uids.empty()) return {original, original_lod};
       auto const mddf = modern_placements<ENTRY_MDDF>(legacy, fourcc('M','D','D','F'),
         fourcc('M','M','I','D'), fourcc('M','M','D','X'), original, &options.object_uids, &options.object_file_ids);
@@ -1817,7 +1824,6 @@ namespace Noggit::Formats::ADT
       if (!merged.changed.empty() && !backing.has(ShadowlandsADTPart::Obj1))
         throw std::runtime_error("Cannot change Forever placements without a supported original OBJ1.");
       auto lod = merge_forever_obj1(original_lod, merged, options.object_bounds);
-      if (changed_placements) *changed_placements = std::move(merged.changed);
       return {std::move(merged.primary), std::move(lod)};
     }
 
@@ -2262,6 +2268,31 @@ namespace Noggit::Formats::ADT
     return backing;
   }
 
+  std::string ShadowlandsADTCodec::snapshotForeverTerrain(std::string const& root_path, ForeverHeightEdits const& edits)
+  {
+    auto const original = read_part(root_path, true).bytes;
+    auto const lod = read_part(split_path(root_path, "_lod"), true).bytes;
+    auto edited = original;
+    for (auto const& chunk : parse_chunks(original, "Forever ROOT for terrain capture"))
+    {
+      if (chunk.magic != fourcc('M','C','N','K')) continue;
+      auto const native = ForeverTerrain::ByteView{original}.subspan(chunk.payload, chunk.size);
+      if (native.size() < sizeof(MapChunkHeader)) throw std::runtime_error("Truncated native MCNK in terrain capture.");
+      MapChunkHeader header{};
+      std::memcpy(&header, native.data(), sizeof(header));
+      if (header.ix >= 16 || header.iy >= 16) throw std::runtime_error("Invalid native MCNK coordinates in terrain capture.");
+      auto const& heights = edits[header.iy * 16 + header.ix];
+      if (heights.empty()) continue;
+      // The native writer needs only the indexed canonical header for a
+      // height edit. The snapshot preserves the original non-height bytes.
+      auto const replacement = ForeverTerrain::rewriteRoot(native, native.first(sizeof(header)),
+        static_cast<std::uint16_t>(ForeverChunkEdit::Height), 0, heights);
+      if (replacement.size() != native.size()) throw std::runtime_error("A height-only capture changed native MCNK size.");
+      std::copy(replacement.begin(), replacement.end(), edited.begin() + chunk.payload);
+    }
+    return ForeverTerrainDiagnostic::snapshot(original, lod, edited, true);
+  }
+
   ShadowlandsADTBackingStore ShadowlandsADTCodec::createBackingStore(
     std::string const& root_path, std::vector<std::uint8_t> const& legacy_adt)
   {
@@ -2469,6 +2500,73 @@ namespace Noggit::Formats::ADT
       return {heights, holes};
     }
 
+    std::size_t forever_object_envelope_offset(Bytes const& lod)
+    {
+      constexpr auto mver = fourcc('M','V','E','R'), mlhd = fourcc('M','L','H','D');
+      auto const chunks = parse_chunks(lod, "Forever terrain LOD");
+      auto const* version = find_chunk(chunks, mver);
+      auto const* header = find_chunk(chunks, mlhd);
+      if (!version || version->size != 4 || !header || header->size != 28
+          || std::count_if(chunks.begin(), chunks.end(), [](auto const& chunk) { return chunk.magic == mver; }) != 1
+          || std::count_if(chunks.begin(), chunks.end(), [](auto const& chunk) { return chunk.magic == mlhd; }) != 1)
+        throw std::runtime_error("Cannot validate native Forever LOD object coverage without a unique MVER and MLHD.");
+      std::uint32_t value;
+      std::memcpy(&value, lod.data() + version->payload, sizeof(value));
+      if (value != 18)
+        throw std::runtime_error("Cannot validate native Forever LOD object coverage for this version.");
+      return header->payload + 12;
+    }
+
+    std::optional<std::array<float,2>> forever_obj1_heights(Bytes const& obj1)
+    {
+      auto const chunks = parse_chunks(obj1, "Forever OBJ1 object coverage");
+      std::optional<std::array<float,2>> range;
+      for (auto const kind : {fourcc('M','L','D','X'), fourcc('M','L','M','X')})
+      {
+        auto const* part = find_chunk(chunks, kind);
+        if (!part || std::count_if(chunks.begin(), chunks.end(), [kind](auto const& c) { return c.magic == kind; }) != 1)
+          throw std::runtime_error("Cannot validate native Forever LOD coverage without both OBJ1 extent tables.");
+        for (auto const& extent : placement_records<LodExtent>(obj1, *part, "Forever OBJ1 object coverage"))
+        {
+          auto const lo = extent.min[2], hi = extent.max[2];
+          if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi)
+            throw std::runtime_error("Invalid height bounds in a native Forever OBJ1 extent table.");
+          if (!range) range = std::array{lo, hi};
+          else
+          {
+            (*range)[0] = std::min((*range)[0], lo);
+            (*range)[1] = std::max((*range)[1], hi);
+          }
+        }
+      }
+      return range;
+    }
+
+    std::optional<std::array<float,2>> forever_object_envelope(Bytes const& lod, Bytes const& old_obj1,
+                                                              Bytes const& new_obj1)
+    {
+      auto const offset = forever_object_envelope_offset(lod);
+      std::array<float,2> baseline;
+      std::memcpy(baseline.data(), lod.data() + offset, 2 * sizeof(float));
+      auto const [lo, hi] = baseline;
+      auto const original = forever_obj1_heights(old_obj1);
+      bool const empty = lo == 1.f && hi == -1.f;
+      if (!std::isfinite(lo) || !std::isfinite(hi) || (lo > hi && !empty)
+          || (original && (empty || (*original)[0] < lo || (*original)[1] > hi)))
+        throw std::runtime_error("The original Forever MLHD object envelope does not cover its native OBJ1 heights.");
+      auto const updated = forever_obj1_heights(new_obj1);
+      if (!updated) return std::nullopt;
+      auto const envelope = empty ? *updated : std::array{std::min(lo, (*updated)[0]), std::max(hi, (*updated)[1])};
+      if (envelope == baseline) return std::nullopt;
+      return envelope;
+    }
+
+    void patch_forever_object_envelope(Bytes& lod, std::array<float,2> const& envelope)
+    {
+      auto const offset = forever_object_envelope_offset(lod);
+      std::memcpy(lod.data() + offset, envelope.data(), 2 * sizeof(float));
+    }
+
     bool save_forever(ShadowlandsADTBackingStore const& backing, Bytes const& legacy,
                       ForeverSaveOptions const& options)
     {
@@ -2494,24 +2592,12 @@ namespace Noggit::Formats::ADT
         if (root != original_root) preserve_forever_root_offsets(original_root, root);
       }
 
-      std::set<std::uint32_t> changed_placements;
-      auto [obj0, obj1] = forever_objects_for_save(backing, legacy, options, &changed_placements);
+      auto [obj0, obj1] = forever_objects_for_save(backing, legacy, options);
       auto const& original_lod = backing.part(ShadowlandsADTPart::Lod).bytes;
       auto lod = original_lod;
-      if (obj1 != backing.part(ShadowlandsADTPart::Obj1).bytes && !original_lod.empty())
-      {
-        auto const tables = parse_chunks(original_lod, "Forever terrain LOD");
-        auto const* bounds = find_chunk(tables, fourcc('M','L','H','D'));
-        if (!bounds || bounds->size != 28)
-          throw std::runtime_error("Cannot validate native LOD object coverage.");
-        float minimum, maximum;
-        std::memcpy(&minimum, original_lod.data() + bounds->payload + 12, sizeof(float));
-        std::memcpy(&maximum, original_lod.data() + bounds->payload + 16, sizeof(float));
-        for (auto const& [uid, extents] : options.object_bounds)
-          if (changed_placements.contains(uid) && !(extents[1] >= minimum && extents[4] <= maximum))
-            throw std::runtime_error("Placement UID " + std::to_string(uid)
-              + " exceeds the native terrain LOD object bounds. This export cannot expand those bounds safely.");
-      }
+      auto const& original_obj1 = backing.part(ShadowlandsADTPart::Obj1).bytes;
+      auto const object_envelope = obj1 != original_obj1 ? forever_object_envelope(original_lod, original_obj1, obj1)
+                                                        : std::nullopt;
       bool heights = false;
       bool holes = false;
       if (root != original_root)
@@ -2519,6 +2605,8 @@ namespace Noggit::Formats::ADT
 
       ForeverSaveOptions::HorizonFiles parts;
       std::vector<std::array<int, 2>> border_directions;
+      TerrainLodAnchors retained_anchors;
+      bool defer_shared_border = false;
       if (heights || holes)
       {
         if (original_lod.empty() || !options.prepare_horizon)
@@ -2529,17 +2617,20 @@ namespace Noggit::Formats::ADT
           bool const validate_borders = heights && options.batch && options.validate_terrain_borders;
           if (validate_borders)
             border_directions = TerrainLodUpdater::changedApronNeighbors(original_root, root);
+          defer_shared_border = !border_directions.empty();
           std::vector<std::array<int, 2>> lod_borders;
           lod = TerrainLodUpdater::update(original_root, original_lod, root, &lod_diagnostics, false, true,
-                                          !border_directions.empty(), validate_borders ? &lod_borders : nullptr);
+                                          defer_shared_border, validate_borders ? &lod_borders : nullptr,
+                                          nullptr, validate_borders ? &retained_anchors : nullptr);
           border_directions.insert(border_directions.end(), lod_borders.begin(), lod_borders.end());
           std::sort(border_directions.begin(), border_directions.end());
           border_directions.erase(std::unique(border_directions.begin(), border_directions.end()), border_directions.end());
         }
         catch (std::runtime_error const&)
         {
-          capture_forever_terrain_failure(backing.source.paths[part_index(ShadowlandsADTPart::Root)],
-                                          original_root, original_lod, root, holes);
+          if (!options.batch)
+            capture_forever_terrain_failure(backing.source.paths[part_index(ShadowlandsADTPart::Root)],
+                                            original_root, original_lod, root, holes);
           throw;
         }
         parts = options.prepare_horizon(original_root, root, heights, holes);
@@ -2547,6 +2638,7 @@ namespace Noggit::Formats::ADT
             << backing.source.paths[part_index(ShadowlandsADTPart::Root)]
             << ". " << lod_diagnostics << std::endl;
       }
+      if (object_envelope) patch_forever_object_envelope(lod, *object_envelope);
       auto stage = [&](ShadowlandsADTPart part, Bytes& bytes)
       {
         if (backing.part(part).bytes != bytes)
@@ -2560,6 +2652,13 @@ namespace Noggit::Formats::ADT
       stage(ShadowlandsADTPart::Lod, lod);
       if (options.batch)
       {
+        if (heights && options.validate_terrain_borders)
+          options.batch->terrainRevisions.push_back({
+            backing.source.paths[part_index(ShadowlandsADTPart::Root)],
+            backing.source.paths[part_index(ShadowlandsADTPart::Lod)],
+            original_root, original_lod, border_directions, std::move(retained_anchors),
+            object_envelope, options.validate_terrain_borders, defer_shared_border
+          });
         if (!border_directions.empty())
           options.batch->validateTerrainBorders.emplace_back(
             [validate = options.validate_terrain_borders, directions = std::move(border_directions)](auto const& files) {
@@ -2579,12 +2678,108 @@ namespace Noggit::Formats::ADT
         save_parts(parts);
       return updated_lod;
     }
+
+    std::string forever_neighbor_root(std::string const& path, int dx, int dz)
+    {
+      auto const extension = path.rfind(".adt");
+      auto const second = path.rfind('_', extension);
+      auto const first = second == std::string::npos || second == 0
+        ? std::string::npos : path.rfind('_', second - 1);
+      if (extension == std::string::npos || extension + 4 != path.size()
+          || first == std::string::npos || second >= extension)
+        throw std::runtime_error("Cannot identify a staged Forever terrain tile: " + path);
+      auto const coordinate = [&](std::size_t begin, std::size_t end) {
+        int value = 0;
+        auto const* last = path.data() + end;
+        auto const result = std::from_chars(path.data() + begin, last, value);
+        if (result.ec != std::errc{} || result.ptr != last || value < 0 || value >= 64)
+          throw std::runtime_error("Invalid staged Forever terrain tile coordinates: " + path);
+        return value;
+      };
+      auto const x = coordinate(first + 1, second) + dx;
+      auto const z = coordinate(second + 1, extension) + dz;
+      if (x < 0 || x >= 64 || z < 0 || z >= 64) return {};
+      return path.substr(0, first + 1) + std::to_string(x) + "_" + std::to_string(z) + ".adt";
+    }
+
+    std::optional<ForeverExportFiles> coordinate_forever_lod_batch(ForeverSaveBatch const& batch)
+    {
+      if (batch.terrainRevisions.size() < 2) return std::nullopt;
+      std::map<std::string, std::size_t> index;
+      std::vector<TerrainLodAnchors> retained;
+      retained.reserve(batch.terrainRevisions.size());
+      for (auto const& revision : batch.terrainRevisions)
+      {
+        if (!index.emplace(revision.rootPath, retained.size()).second)
+          throw std::runtime_error("Duplicate staged Forever terrain tile: " + revision.rootPath);
+        retained.push_back(revision.retainedAnchors);
+      }
+      auto const neighbor = [&](std::size_t tile, int dx, int dz) -> std::optional<std::size_t> {
+        auto const found = index.find(forever_neighbor_root(batch.terrainRevisions[tile].rootPath, dx, dz));
+        return found == index.end() ? std::nullopt : std::optional{found->second};
+      };
+
+      std::optional<ForeverExportFiles> result;
+      std::vector<std::vector<std::array<int, 2>>> extra_borders(batch.terrainRevisions.size());
+      auto const rebuild = [&](std::size_t tile, TerrainLodAnchors const& forced) {
+        if (!result) result = batch.files;
+        auto& files = *result;
+        auto const& revision = batch.terrainRevisions[tile];
+        auto const root = std::find_if(files.begin(), files.end(), [&](auto const& file) {
+          return file.first == revision.rootPath;
+        });
+        if (root == files.end())
+          throw std::runtime_error("Missing staged ROOT for coordinated Forever terrain: " + revision.rootPath);
+        TerrainLodAnchors anchors;
+        std::vector<std::array<int, 2>> borders;
+        Bytes replacement;
+        std::string diagnostics;
+        try
+        {
+          replacement = TerrainLodUpdater::update(revision.originalRoot, revision.originalLod, root->second,
+            &diagnostics, false, true, revision.deferSharedBorder, &borders, &forced, &anchors);
+          if (revision.objectEnvelope) patch_forever_object_envelope(replacement, *revision.objectEnvelope);
+        }
+        catch (std::runtime_error const& error)
+        {
+          throw std::runtime_error("Cannot coordinate the native terrain LOD of " + revision.rootPath
+                                   + ": " + error.what());
+        }
+        auto& extra = extra_borders[tile];
+        extra.clear();
+        for (auto const& direction : borders)
+          if (std::find(revision.borderDirections.begin(), revision.borderDirections.end(), direction)
+              == revision.borderDirections.end())
+            extra.push_back(direction);
+        auto const lod = std::find_if(files.begin(), files.end(), [&](auto const& file) {
+          return file.first == revision.lodPath;
+        });
+        if (replacement == revision.originalLod)
+        {
+          if (lod != files.end()) files.erase(lod);
+        }
+        else if (lod == files.end())
+          files.emplace_back(revision.lodPath, std::move(replacement));
+        else
+          lod->second = std::move(replacement);
+        Log << "[Terrain LOD] Coordinated " << revision.rootPath << ". " << diagnostics << std::endl;
+        return anchors;
+      };
+      coordinateTerrainLodAnchors(retained, neighbor, rebuild);
+      if (result)
+        for (std::size_t i = 0; i < extra_borders.size(); ++i)
+          if (!extra_borders[i].empty())
+            batch.terrainRevisions[i].validateBorders(*result, extra_borders[i]);
+      return result;
+    }
   }
 
   void ShadowlandsADTCodec::commitForeverSaveBatch(ForeverSaveBatch const& batch)
   {
-    for (auto const& validate : batch.validateTerrainBorders) validate(batch.files);
-    save_parts(batch.files);
+    auto const coordinated = coordinate_forever_lod_batch(batch);
+    auto const& files = coordinated ? *coordinated : batch.files;
+    for (auto const& validate : batch.validateTerrainBorders) validate(files);
+    save_parts(files);
   }
 
   bool ShadowlandsADTCodec::saveFromLegacy(

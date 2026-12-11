@@ -6,13 +6,16 @@
 #include <QTemporaryDir>
 
 #include <initializer_list>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace Noggit::Formats::ADT::ForeverTerrainDiagnostic
 {
-  inline QString writeCapture(std::initializer_list<std::pair<QString, std::string>> files)
+  using CaptureFile = std::pair<QString, std::string>;
+
+  inline QString writeCapture(std::span<CaptureFile const> files)
   {
     QTemporaryDir directory(QDir::current().absoluteFilePath(QStringLiteral("noggit-forever-terrain-XXXXXX")));
     if (!directory.isValid()) throw std::runtime_error(directory.errorString().toStdString());
@@ -27,5 +30,10 @@ namespace Noggit::Formats::ADT::ForeverTerrainDiagnostic
     }
     directory.setAutoRemove(false);
     return directory.path();
+  }
+
+  inline QString writeCapture(std::initializer_list<CaptureFile> files)
+  {
+    return writeCapture(std::span(files.begin(), files.size()));
   }
 }

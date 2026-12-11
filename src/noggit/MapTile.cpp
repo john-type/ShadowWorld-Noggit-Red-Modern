@@ -31,10 +31,13 @@
 #include <noggit/formats/adt/ForeverTerrainDiagnosticFiles.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
+#include <iomanip>
 #include <limits>
 #include <map>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -42,6 +45,16 @@
 
 namespace
 {
+  void collect_forever_height_edits(MapChunk const& chunk, std::array<float, mapbufsize> const& baseline,
+    std::vector<Noggit::Formats::ADT::ForeverHeightEdit>& edits)
+  {
+    for (unsigned vertex = 0; vertex < baseline.size(); ++vertex)
+    {
+      auto const after = chunk.mVertices[vertex].y;
+      if (baseline[vertex] != after) edits.push_back({vertex, baseline[vertex], after});
+    }
+  }
+
   void capture_forever_terrain_border_failure(World const& world, TileIndex const& tile, TileIndex const& neighbor,
     Noggit::Formats::ADT::TerrainLodBorderTile const& current, Noggit::Formats::ADT::TerrainLodBorderTile const& companion,
     int dx, int dz, std::string_view failure)
@@ -759,7 +772,11 @@ bool MapTile::saveTile(World* world, derived_save_policy derived,
         == BlizzardArchive::ClientVersion::FOREVER)
     {
       Noggit::Formats::ADT::ForeverSaveBatch local_batch;
-      if (!save(world, use_mclq, derived, &local_batch)) return false;
+      if (!save(world, use_mclq, derived, &local_batch))
+      {
+        captureForeverSaveFailure({this}, _last_save_failure);
+        return false;
+      }
       if (!local_batch.files.empty() || !local_batch.validateTerrainBorders.empty())
         Noggit::Formats::ADT::ShadowlandsADTCodec::commitForeverSaveBatch(local_batch);
       completeForeverSave();
@@ -772,7 +789,62 @@ bool MapTile::saveTile(World* world, derived_save_policy derived,
     if (Noggit::Application::NoggitApplication::instance()->clientData()->version()
         != BlizzardArchive::ClientVersion::FOREVER)
       throw;
-    return reportSaveFailure(world, error.what());
+    reportSaveFailure(world, error.what());
+    if (!batch) captureForeverSaveFailure({this}, _last_save_failure);
+    return false;
+  }
+}
+
+void MapTile::captureForeverSaveFailure(std::vector<MapTile*> const& tiles, std::string_view reason)
+{
+  if (qgetenv("NOGGIT_FOREVER_TERRAIN_DIAGNOSTICS") != "1") return;
+  try
+  {
+    using namespace Noggit::Formats::ADT;
+    namespace Diagnostic = ForeverTerrainDiagnostic;
+    std::ostringstream report;
+    report << "Forever failed save terrain candidates\n" << reason << '\n';
+    std::vector<Diagnostic::CaptureFile> files;
+    for (auto const* tile : tiles)
+    {
+      auto const name = tile->_world->basename + "_" + std::to_string(tile->index.x) + "_" + std::to_string(tile->index.z);
+      report << '\n' << name << " (" << tile->_file_key.filepath() << ")\n";
+      ForeverHeightEdits edits;
+      try
+      {
+        if (tile->loading_failed()) throw std::runtime_error("The editor tile did not load successfully.");
+        for (unsigned z = 0; z < 16; ++z)
+          for (unsigned x = 0; x < 16; ++x)
+          {
+            auto const* chunk = tile->mChunks[z][x].get();
+            if (!chunk || !(chunk->saveEditFlags() & VERTEX)) continue;
+            auto const* baseline = chunk->savedHeights();
+            if (!baseline) throw std::runtime_error("Missing saved editor heights at chunk "
+              + std::to_string(x) + "," + std::to_string(z) + ".");
+            collect_forever_height_edits(*chunk, *baseline, edits[z * 16 + x]);
+          }
+        files.emplace_back(QString::fromStdString(name + "-snapshot.txt"),
+          ShadowlandsADTCodec::snapshotForeverTerrain(tile->_file_key.filepath(), edits));
+      }
+      catch (std::exception const& error)
+      {
+        report << "Could not encode a native replay snapshot: " << error.what() << '\n';
+        // Preserve all available authored bytes even when the native baseline
+        // is unreadable or the validated writer cannot encode the intent.
+        for (unsigned i = 0; i < edits.size(); ++i)
+          for (auto const& edit : edits[i])
+            report << std::dec << "authored " << i % 16 << ' ' << i / 16 << ' ' << edit.vertex << ' '
+                   << std::hex << std::setfill('0') << std::setw(8) << std::bit_cast<std::uint32_t>(edit.before) << ' '
+                   << std::setw(8) << std::bit_cast<std::uint32_t>(edit.after) << std::dec << '\n';
+      }
+    }
+    files.emplace_back(QStringLiteral("batch-report.txt"), report.str());
+    auto const directory = Diagnostic::writeCapture(files);
+    Log << "[ADT Save] Captured all pending Forever terrain candidates at " << directory.toStdString() << std::endl;
+  }
+  catch (std::exception const& error)
+  {
+    LogError << "[ADT Save] Could not capture pending Forever terrain candidates: " << error.what() << std::endl;
   }
 }
 
@@ -832,12 +904,7 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
             return reportSaveFailure(world, "Missing the saved height baseline for terrain chunk "
                                      + std::to_string(x) + "," + std::to_string(y) + ".");
           auto& heights = forever_save.heights[y * 16 + x];
-          for (unsigned vertex = 0; vertex < baseline->size(); ++vertex)
-          {
-            auto const before = (*baseline)[vertex];
-            auto const after = mChunks[y][x]->mVertices[vertex].y;
-            if (before != after) heights.push_back({vertex, before, after});
-          }
+          collect_forever_height_edits(*mChunks[y][x], *baseline, heights);
           if (!heights.empty()) mark(Edit::Height);
         }
         if (flags & NORMALS) mark(Edit::Normals);

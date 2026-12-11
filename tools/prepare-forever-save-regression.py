@@ -16,8 +16,10 @@ HEAD = r"""
 #include <noggit/formats/adt/ForeverTerrainLayout.hpp>
 #include <noggit/formats/adt/RetailObjectTables.hpp>
 #include <noggit/formats/adt/RetailRootLayout.hpp>
+#include <noggit/formats/adt/TerrainLodAnchorPlan.hpp>
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
 #include <noggit/formats/adt/TextureMetadata.hpp>
+#include <charconv>
 #include <cmath>
 #include <filesystem>
 #include <fstream>

@@ -43,6 +43,11 @@ if(NOGGIT_FOREVER_WET_FIXTURE_DIR)
             "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_32_26.adt"
             "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_32_26_lod.adt"
             "${CMAKE_CURRENT_LIST_DIR}/fixtures/azeroth-32-26-windows-stroke.txt")
+        add_test(NAME forever_windows_skirt_stroke_71037
+          COMMAND terrain_lod_updater --windows-skirt-stroke-fixture
+            "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_32_26.adt"
+            "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_32_26_lod.adt"
+            "${CMAKE_CURRENT_LIST_DIR}/fixtures/azeroth-32-26-windows-skirt-stroke.txt")
       endif()
     endif()
   endforeach()
@@ -101,6 +106,9 @@ if(Python3_Interpreter_FOUND)
   if("31_26" IN_LIST forever_wet_save_tiles AND "32_26" IN_LIST forever_wet_save_tiles)
     add_test(NAME forever_native_shared_vertex_save_71037
       COMMAND forever_native_save --paired-seam "${NOGGIT_FOREVER_WET_FIXTURE_DIR}")
+    add_test(NAME forever_native_coordinated_skirt_save_71037
+      COMMAND forever_native_save --coordinated-skirt "${NOGGIT_FOREVER_WET_FIXTURE_DIR}"
+        "${CMAKE_CURRENT_LIST_DIR}/fixtures/azeroth-32-26-windows-skirt-stroke.txt")
   endif()
   set(save_modes_source "${CMAKE_CURRENT_BINARY_DIR}/forever-save-modes-regression.cpp")
   set(save_modes_tool "${CMAKE_CURRENT_LIST_DIR}/../tools/prepare-forever-save-modes-regression.py")
@@ -113,6 +121,7 @@ if(Python3_Interpreter_FOUND)
       "${NOGGIT_SOURCE}/noggit/MapTile.cpp" "${NOGGIT_SOURCE}/noggit/MapTileModern.cpp"
       "${NOGGIT_SOURCE}/noggit/Misc.cpp"
       "${NOGGIT_SOURCE}/noggit/World.cpp" "${NOGGIT_SOURCE}/noggit/World.inl"
+      "${NOGGIT_SOURCE}/noggit/ui/TerrainTool.cpp"
       "${NOGGIT_SOURCE}/noggit/rendering/TileRender.cpp" "${NOGGIT_SOURCE}/noggit/texture_set.cpp"
       "${CMAKE_CURRENT_LIST_DIR}/forever-save-modes-regression.inc"
     VERBATIM)

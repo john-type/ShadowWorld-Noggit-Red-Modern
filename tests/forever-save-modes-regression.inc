@@ -19,11 +19,14 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_set>
 #include <string_view>
+#include <unordered_set>
+#include <variant>
 #include <vector>
+#include <glm/geometric.hpp>
 #include <noggit/MapHeaders.h>
 #include <noggit/Alphamap.hpp>
+#include <noggit/map_enums.hpp>
 #include <noggit/tool_enums.hpp>
 #include <math/trig.hpp>
 
@@ -43,6 +46,12 @@ namespace
   }
 
   std::vector<int> staged, published, completed, refreshed;
+  struct SaveFailureCapture
+  {
+    std::vector<int> tiles;
+    std::string reason;
+  };
+  std::vector<SaveFailureCapture> captured_failures;
   unsigned batches = 0;
   bool failCommit = false;
 
@@ -52,6 +61,7 @@ namespace
     published.clear();
     completed.clear();
     refreshed.clear();
+    captured_failures.clear();
     batches = 0;
   }
 }
@@ -69,6 +79,12 @@ namespace Noggit::Formats::ADT
   {
     static void commitForeverSaveBatch(ForeverSaveBatch const& batch);
   };
+  // The real native save fixture exercises terrain LOD negotiation. Here the
+  // staged files are markers for the surrounding save and edit lifecycle.
+  std::optional<ForeverExportFiles> coordinate_forever_lod_batch(ForeverSaveBatch const&)
+  {
+    return std::nullopt;
+  }
   std::vector<int> stagedTileIds(ForeverExportFiles const& files)
   {
     std::vector<int> ids;
@@ -101,7 +117,6 @@ namespace Noggit::Formats::ADT
   };
 }
 
-enum class derived_save_policy { rebuild };
 constexpr auto rebuild = derived_save_policy::rebuild;
 struct World;
 struct MapTile;
@@ -116,6 +131,20 @@ struct TileIndex
     : x(static_cast<int>(std::floor(pos.x / TILESIZE))), z(static_cast<int>(std::floor(pos.z / TILESIZE))) {}
   bool is_valid() const { return x >= 0 && x < 64 && z >= 0 && z < 64; }
 };
+
+struct SceneObject
+{
+  std::uint32_t uid = 0;
+  glm::vec3 pos{};
+  std::vector<TileIndex> coverage;
+  std::array<float, 2> y_bounds{};
+  void recalcExtents() { y_bounds = {pos.y - 2.f, pos.y + 8.f}; }
+};
+struct ModelInstance : SceneObject {};
+struct WMOInstance : SceneObject {};
+using selected_object_type = SceneObject*;
+using selection_type = std::variant<selected_object_type, std::monostate>;
+constexpr auto eEntry_MapChunk = 1u;
 
 std::string captured_border_failure;
 void capture_forever_terrain_border_failure(World const&, TileIndex const&, TileIndex const&,
@@ -280,6 +309,12 @@ struct MapTile
   }
   std::set<unsigned> const& foreverObjectEdits() const { return _forever_object_edits; }
   std::string const& lastSaveFailure() const { return _last_save_failure; }
+  static void captureForeverSaveFailure(std::vector<MapTile*> const& tiles, std::string_view reason)
+  {
+    SaveFailureCapture capture{{}, std::string(reason)};
+    for (auto const* tile : tiles) capture.tiles.push_back(tile->id);
+    captured_failures.push_back(std::move(capture));
+  }
   World* getWorld() const { return _world; }
   void completeForeverSave();
   bool hasPendingForeverEdits() const;
@@ -356,6 +391,20 @@ struct World
   MapIndex& mapIndex;
   std::string basename = "Azeroth";
   TerrainActionFixture* _terrain_action = nullptr;
+  struct ModelStorage
+  {
+    std::vector<ModelInstance> m2s;
+    std::vector<WMOInstance> wmos;
+    void for_each_m2_instance(auto read) { for (auto& model : m2s) read(model); }
+    void for_each_wmo_instance(auto read) { for (auto& model : wmos) read(model); }
+  } _model_instance_storage;
+  struct ModelCoverageChange
+  {
+    std::uint32_t uid;
+    model_update update;
+    std::array<float, 2> y_bounds;
+  };
+  std::vector<ModelCoverageChange> model_coverage_changes;
   struct Horizon
   {
     void update_horizon_tile(MapTile* tile) { refreshed.push_back(tile->id); }
@@ -375,8 +424,22 @@ struct World
   bool applyForeverTerrainBrush(glm::vec3 const&, float, std::function<std::optional<float>(glm::vec3 const&)> const&);
   bool GetVertex(float, float, glm::vec3*) const;
   bool changeTerrain(glm::vec3 const&, float, float, int, float);
+  void changeObjectsWithTerrain(glm::vec3 const&, float, float, int, float, bool, bool);
+  std::vector<selected_object_type> getObjectsInRange(glm::vec3 const&, float, bool, bool, bool);
+  void updateTilesEntry(selection_type, model_update);
+  void move_model(selection_type, float, float, float);
   void flattenTerrain(glm::vec3 const&, float, float, int, flatten_mode const&, glm::vec3 const&, math::degrees, math::degrees);
   void blurTerrain(glm::vec3 const&, float, float, int, flatten_mode const&);
+
+  // The image-mask and vertex-selection tools are outside this unmasked brush fixture.
+  std::vector<std::pair<SceneObject*, float>> getObjectsGroundDistance(glm::vec3 const&, float, bool, bool)
+  { throw std::logic_error("Unexpected masked stroke"); }
+  glm::vec3 get_ground_height(glm::vec3) { throw std::logic_error("Unexpected masked stroke"); }
+  void set_model_pos(SceneObject*, glm::vec3) { throw std::logic_error("Unexpected masked stroke"); }
+  void stamp(glm::vec3 const&, float, int*, float, float, int, bool) { throw std::logic_error("Unexpected masked stroke"); }
+  void selectVertices(glm::vec3 const&, float) { throw std::logic_error("Unexpected vertex selection"); }
+  bool deselectVertices(glm::vec3 const&, float) { throw std::logic_error("Unexpected vertex selection"); }
+  void clearVertexSelection() { throw std::logic_error("Unexpected vertex selection"); }
 };
 
 namespace
@@ -470,9 +533,42 @@ struct TerrainActionFixture
   MapView* _map_view;
   unsigned _flags = ActionFlags::eCHUNKS_TERRAIN;
   std::vector<std::pair<MapChunk*, std::array<float, 145 * 3>>> _chunk_terrain_pre, _chunk_terrain_post;
+  std::map<SceneObject*, glm::vec3> transformed_objects;
+  void registerObjectTransformed(SceneObject* object) { transformed_objects.try_emplace(object, object->pos); }
   void registerChunkTerrainChange(MapChunk* chunk);
   void finish();
   void apply(bool redo);
+};
+
+void World::updateTilesEntry(selection_type entry, model_update update)
+{
+  auto* object = std::get<SceneObject*>(entry);
+  model_coverage_changes.push_back({object->uid, update, object->y_bounds});
+  for (auto const& coordinates : object->coverage)
+    mapIndex.getTile(coordinates)->markForeverObjectEdited(object->uid);
+}
+
+struct TerrainToolFixture
+{
+  struct Slider { float amount; float value() const { return amount; } };
+  struct Toggle { bool active = false; bool isChecked() const { return active; } };
+  struct Mask
+  {
+    bool isEnabled() const { return false; }
+    bool getBrushMode() const { return false; }
+  } mask;
+  Slider radius{14 * UNITSIZE}, speed{1.f}, inner_radius{0.f};
+  Toggle snap_wmo, snap_m2;
+  Slider* _radius_slider = &radius;
+  Slider* _speed_slider = &speed;
+  Slider* _inner_radius_slider = &inner_radius;
+  Toggle* _snap_wmo_objects_chkbox = &snap_wmo;
+  Toggle* _snap_m2_objects_chkbox = &snap_m2;
+  Mask* _image_mask_group = &mask;
+  int _edit_type = eTerrainType_Linear;
+  int _mask_image = 0;
+  math::degrees _vertex_angle{0.f}, _vertex_orientation{0.f};
+  void changeTerrain(World*, glm::vec3 const&, float);
 };
 
 // PRODUCTION EDIT AND SAVE METHODS
@@ -684,6 +780,9 @@ void testSaveModeSelectionAndFailures()
         "Staging failure published or completed an earlier tile");
   check(map.lastSaveFailure().find("Azeroth tile (1,0): simulated native save failure") != std::string::npos,
         "Save Changed lost the tile and validation reason from the failed staging operation");
+  check(!captured_failures.empty() && captured_failures.back().tiles == std::vector{0, 1, 2}
+          && captured_failures.back().reason == map.lastSaveFailure(),
+        "Staging failure did not capture all pending tiles, including the unvisited tile");
   check(current.changed && neighbor.changed && current.foreverObjectEdits() == std::set<unsigned>{10}
         && neighbor.foreverObjectEdits() == std::set<unsigned>{20} && batches == committed_batches
         && (current.getChunk(0, 0)->saveEditFlags() & ChunkUpdateFlags::ALPHAMAP)
@@ -698,11 +797,17 @@ void testSaveModeSelectionAndFailures()
           && neighbor.hasPendingForeverEdits() && distant.hasPendingForeverEdits()
           && map.lastSaveFailure().find("Azeroth tile (1,0): unresolved native placement") != std::string::npos,
         "Final object validation committed an incomplete batch or discarded the failure reason");
+  check(captured_failures.back().tiles == std::vector{0, 1, 2}
+          && captured_failures.back().reason == map.lastSaveFailure(),
+        "Post-staging refusal did not capture each pending tile");
   neighbor.failObjectValidation = false;
   failCommit = true;
   check(!map.saveall(&world, rebuild) && published.empty() && completed.empty() && current.changed && neighbor.changed
           && map.lastSaveFailure() == "Simulated batch commit failure",
         "Batch commit failure discarded pending edits");
+  check(captured_failures.back().tiles == std::vector{0, 1, 2}
+          && captured_failures.back().reason == map.lastSaveFailure(),
+        "Commit failure did not capture the full set of pending tiles");
 
   failCommit = false;
   check(map.saveChanged(&world, false, rebuild), "Retry after staging or commit failure failed");
@@ -1054,8 +1159,112 @@ void testBrushWithFailedCompanionLoad()
         "The brush reported success despite a failed terrain load");
   check(east.load_waits == 1, "The brush did not attempt to load its missing companion");
   expectSeamHeight(copies, base);
+  auto& model = scene.world._model_instance_storage.m2s.emplace_back();
+  model.uid = 139983;
+  model.pos = center + glm::vec3(0.f, 5.f, 0.f);
+  model.coverage = {{31, 26}};
+  model.recalcExtents();
+  auto const original = model.pos;
+  TerrainToolFixture tool;
+  tool.radius.amount = 0.25f * UNITSIZE;
+  tool.snap_m2.active = true;
+  tool.changeTerrain(&scene.world, center, 0.125f);
+  check(model.pos == original && scene.world.model_coverage_changes.empty(),
+        "The terrain tool snapped an object after its terrain stamp failed");
   check(scene.map.saveChanged(&scene.world, false, rebuild) && staged.empty()
           && published.empty() && completed.empty(), "An unrepeatable brush changed a tile or left it dirty");
+}
+
+void testLargeDrySculptAndObjectSnapping()
+{
+  clearWrites();
+  BrushScene scene;
+  auto& northwest = scene.load(0, 0);
+  auto& northeast = scene.load(1, 0);
+  auto& southwest = scene.load(0, 1);
+  auto& southeast = scene.load(1, 1);
+  scene.capture();
+  std::array<SeamCopy, 4> const peak{{{northwest.getChunk(15, 15), 144}, {northeast.getChunk(0, 15), 136},
+    {southwest.getChunk(15, 0), 8}, {southeast.getChunk(0, 0), 0}}};
+
+  glm::vec3 const mountain{TILESIZE, 0.f, TILESIZE};
+  auto& storage = scene.world._model_instance_storage;
+  storage.m2s.resize(2);
+  auto& m2 = storage.m2s.front();
+  m2.uid = 139983;
+  m2.pos = mountain + glm::vec3(0.f, 12.f, 0.f);
+  m2.coverage = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+  m2.recalcExtents();
+  auto& outside = storage.m2s.back();
+  outside.uid = 139984;
+  outside.pos = mountain + glm::vec3(300.f, 200.f, 0.f);
+  outside.recalcExtents();
+  auto& wmo = storage.wmos.emplace_back();
+  wmo.uid = 139985;
+  wmo.pos = mountain + glm::vec3(2.f * UNITSIZE, 4.f, 0.f);
+  wmo.coverage = {{1, 0}, {1, 1}};
+  wmo.recalcExtents();
+
+  TerrainToolFixture tool;
+  tool.changeTerrain(&scene.world, mountain, 120.f);
+  expectSeamHeight(peak, 120.f);
+  check(m2.pos.y == 12.f && wmo.pos.y == 4.f && scene.world.model_coverage_changes.empty()
+          && northwest.foreverObjectEdits().empty() && southeast.foreverObjectEdits().empty(),
+        "A large sculpt moved objects with both snap options disabled");
+  scene.action.finish();
+  scene.action.apply(false);
+  expectSeamHeight(peak, 0.f);
+  scene.action.apply(true);
+  expectSeamHeight(peak, 120.f);
+
+  tool.snap_m2.active = true;
+  tool.changeTerrain(&scene.world, mountain, 100.f);
+  check(m2.pos.y == 112.f && wmo.pos.y == 4.f, "M2-only snapping moved the wrong object");
+  tool.snap_m2.active = false;
+  tool.snap_wmo.active = true;
+  auto const wmo_falloff = 1.f - (wmo.pos.x - mountain.x) / tool.radius.amount;
+  tool.changeTerrain(&scene.world, mountain, 140.f);
+  check(m2.pos.y == 112.f && wmo.pos.y == 4.f + 140.f * wmo_falloff,
+        "WMO-only snapping ignored the brush distance or moved an M2");
+  tool.snap_m2.active = true;
+  tool.changeTerrain(&scene.world, mountain, -40.f);
+  expectSeamHeight(peak, 320.f);
+  expectBrushAction(peak, scene.action);
+  check(m2.pos.y == 72.f && wmo.pos.y == (4.f + 140.f * wmo_falloff) + -40.f * wmo_falloff
+          && outside.pos.y == 200.f
+          && m2.y_bounds == std::array{70.f, 80.f}
+          && scene.action.transformed_objects.at(&m2).y == 12.f
+          && scene.action.transformed_objects.at(&wmo).y == 4.f
+          && scene.world.model_coverage_changes.size() == 8,
+        "Repeated Raise and Lower did not retain the original object transforms and update both current bounds");
+
+  glm::vec3 const valley{TILESIZE, 0.f, static_cast<float>(160 * double(UNITSIZE))};
+  tool.changeTerrain(&scene.world, valley, -180.f);
+  tool.changeTerrain(&scene.world, valley, -120.f);
+  check(southwest.getChunk(15, 4)->mVertices[8].y == -300.f && southeast.getChunk(0, 4)->mVertices[0].y == -300.f
+          && northwest.getChunk(4, 4)->mVertices[0].y == 0.f && m2.pos.y == 72.f
+          && scene.world.model_coverage_changes.size() == 8,
+        "A deep valley was clipped, split across the seam, or changed unrelated terrain or objects");
+  expectSeamHeight(peak, 320.f);
+
+  std::vector<int> const batch_tiles{0, 1, 64, 65};
+  northeast.failStage = true;
+  check(!scene.map.saveChanged(&scene.world, false, rebuild) && staged == std::vector{0, 1}
+          && published.empty() && completed.empty() && batches == 0
+          && northwest.foreverObjectEdits().contains(m2.uid) && southeast.foreverObjectEdits().contains(wmo.uid)
+          && northeast.hasPendingForeverEdits() && southwest.hasPendingForeverEdits()
+          && !captured_failures.empty() && captured_failures.back().tiles == batch_tiles,
+        "A failed combined terrain and model save lost pending data from the four tiles");
+  clearWrites();
+  northeast.failStage = false;
+  check(scene.map.saveChanged(&scene.world, false, rebuild) && published == batch_tiles
+          && completed == published && batches == 1 && !northwest.hasPendingForeverEdits()
+          && !northeast.hasPendingForeverEdits() && !southwest.hasPendingForeverEdits() && !southeast.hasPendingForeverEdits(),
+        "Retry did not commit and clear all four terrain and object edits together");
+  staged.clear();
+  check(scene.map.saveall(&scene.world, rebuild) && staged.empty() && batches == 1
+          && scene.world.model_coverage_changes.size() == 8,
+        "Saving an unchanged project repeated the terrain or model operations");
 }
 
 void testReportedBrushFormula()
@@ -1128,6 +1337,7 @@ int main()
   testBrushAtRoundedSharedPosition();
   testBrushAtInheritedFourTileCorner();
   testBrushWithFailedCompanionLoad();
+  testLargeDrySculptAndObjectSnapping();
   testReportedBrushFormula();
   testBlurUsesPreStampHeights();
   std::cout << "Forever tile load, edit epochs, Save Changed, Save All and Save Current passed\n";

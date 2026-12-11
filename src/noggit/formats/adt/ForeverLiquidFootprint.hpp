@@ -44,11 +44,13 @@ namespace Noggit::Formats::ADT::ForeverLiquid
 
     inline bool knownObjectLayout(LiquidKey const& key)
     {
-      // Exact Forever 1.60.1.71037 LiquidObject/LiquidType records point
-      // to LiquidMaterial 130 (LVF 0) for these observed pairs.
-      constexpr std::array<LiquidKey, 8> known{{
+      // These variants use LiquidMaterial 130 (LVF 0) in Forever 1.60.1.71037.
+      // The ocean's secondary value 42 is present in both the native MH2O
+      // and MALP despite having no LiquidObject DB2 record in this build.
+      constexpr std::array<LiquidKey, 10> known{{
         {1240, 6017}, {1240, 20303}, {1240, 20335}, {1240, 20346},
-        {1288, 20340}, {1288, 20347}, {1325, 5988}, {1325, 5989},
+        {1250, 42}, {1288, 20340}, {1288, 20347},
+        {1325, 5988}, {1325, 5989}, {1325, 5990},
       }};
       return std::find(known.begin(), known.end(), key) != known.end();
     }
@@ -100,7 +102,8 @@ namespace Noggit::Formats::ADT::ForeverLiquid
             // The Retail DB2 bridge is not enabled on Forever. Only
             // recognize verified object-based layouts here.
             if (!knownObjectLayout({type, objectOrFormat}) || x || y || width != 8 || height != 8)
-              throw std::runtime_error("Unverified Forever MH2O LiquidObject layout");
+              throw std::runtime_error("Unverified Forever MH2O LiquidObject layout for LiquidType "
+                + std::to_string(type) + ", secondary value " + std::to_string(objectOrFormat));
             format = 0;
           }
           constexpr std::array<unsigned, 4> stride{5, 8, 1, 9};

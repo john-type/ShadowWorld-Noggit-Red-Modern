@@ -187,6 +187,7 @@ public:
 
   void save();
   bool saveall (World*, derived_save_policy derived = derived_save_policy::rebuild);
+  std::string const& lastSaveFailure() const { return _last_save_failure; }
 
   MapTile* getTile(const TileIndex& tile) const;
   MapTile* getTileAbove(MapTile* tile) const;
@@ -226,7 +227,9 @@ public:
 
 private:
   uid_fix_status reviewAndFixUIDs(World*, bool projectOnly);
-  bool saveForeverLoadedTiles(World*, derived_save_policy, bool changedOnly);
+  bool saveForeverLoadedTiles(World*, derived_save_policy);
+  bool canSaveForeverCoverage(World*);
+  std::string _last_save_failure;
 	void ensureModernWdtInProject();
 	uint32_t getHighestGUIDFromFile(const std::string& pFilename) const;
 

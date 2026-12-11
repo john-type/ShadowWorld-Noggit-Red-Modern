@@ -605,9 +605,28 @@ void MapTile::completeForeverSave()
   _forever_object_edits.clear();
 }
 
+bool MapTile::hasPendingForeverEdits() const
+{
+  if (_new_split_tile || _forever_liquid_edited || !_forever_object_edits.empty())
+    return true;
+  bool recorded = false;
+  for (auto const& row : mChunks)
+    for (auto const& chunk : row)
+      if (chunk)
+      {
+        if (chunk->saveEditFlags())
+          return true;
+        recorded |= chunk->recordedSaveEdits();
+      }
+  // A known restored edit is clean. A dirty tile without any known edit must
+  // still reach the save preflight so unsupported changes fail explicitly.
+  return changed.load() && !recorded;
+}
+
 bool MapTile::saveTile(World* world, derived_save_policy derived,
                        Noggit::Formats::ADT::ForeverSaveBatch* batch)
 {
+  _last_save_failure.clear();
   // if we want to save a duplicate with mclq in a separate folder
   /*
   save(world, false);
@@ -621,7 +640,34 @@ bool MapTile::saveTile(World* world, derived_save_policy derived,
   QSettings settings;
   bool use_mclq = settings.value("use_mclq_liquids_export", false).toBool();
 
-  return save(world, use_mclq, derived, batch);
+  try
+  {
+    return save(world, use_mclq, derived, batch);
+  }
+  catch (std::exception const& error)
+  {
+    if (Noggit::Application::NoggitApplication::instance()->clientData()->version()
+        != BlizzardArchive::ClientVersion::FOREVER)
+      throw;
+    return reportSaveFailure(world, error.what());
+  }
+}
+
+bool MapTile::reportSaveFailure(World const* world, std::string const& reason)
+{
+  _last_save_failure = world->basename + " tile " + std::to_string(index.x) + ","
+    + std::to_string(index.z) + ". " + reason;
+  LogError << "[ADT Save] " << _last_save_failure << std::endl;
+  return false;
+}
+
+bool MapTile::validateForeverObjectEdits(World const* world)
+{
+  for (auto uid : _forever_object_edits)
+    if (world->hasUnverifiedNativePlacement(uid))
+      return reportSaveFailure(world, "Object UID " + std::to_string(uid)
+        + " conflicts with another native placement. The original placement could not be identified uniquely.");
+  return true;
 }
 
 bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_policy derived,
@@ -636,16 +682,16 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
   if (is_forever)
   {
     if (!finishedLoading() || loading_failed())
+      return reportSaveFailure(world, "The tile has not finished loading successfully.");
+    if (!hasPendingForeverEdits())
     {
-      LogError << "[Forever ADT] Cannot save an incompletely loaded tile: " << _file_key.stringRepr() << std::endl;
-      return false;
+      if (changed.exchange(false)) completeForeverSave();
+      return true;
     }
-    if (_new_split_tile || _forever_liquid_edited)
-    {
-      LogError << "[Forever ADT] Saving new tile topology or edited liquid data is not supported: "
-               << _file_key.stringRepr() << std::endl;
-      return false;
-    }
+    if (_new_split_tile)
+      return reportSaveFailure(world, "Saving new Forever tile topology is unsupported.");
+    if (_forever_liquid_edited)
+      return reportSaveFailure(world, "Saving directly edited Forever liquid data is unsupported.");
     save_using_mclq_liquids = false;
     using Edit = Noggit::Formats::ADT::ForeverChunkEdit;
     bool any_edits = !_forever_object_edits.empty();
@@ -681,10 +727,11 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
     if (!any_edits)
     {
       if (changed)
-        LogError << "[Forever ADT] Tile has no supported export edits: " << _file_key.stringRepr() << std::endl;
-      return !changed;
+        return reportSaveFailure(world, "The tile has no supported export edits.");
+      return true;
     }
     forever_save.object_uids = _forever_object_edits;
+    if (!validateForeverObjectEdits(world)) return false;
     forever_save.batch = batch;
     forever_save.prepare_horizon = [this, world, batch, client_data](auto const& original, auto const& updated,
                                                                      bool heights, bool holes)
@@ -748,9 +795,7 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
     }
     catch (std::exception const& error)
     {
-      LogError << "[ModernADT][Save] Could not load the original split tile before saving: "
-               << error.what() << std::endl;
-      return false;
+      return reportSaveFailure(world, std::string("Could not load the original split tile. ") + error.what());
     }
   }
 
@@ -775,7 +820,7 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
       // todo: save elsewhere if this happens ? it shouldn't but still
       LogError << "Could not find model with uid=" << uid << " when saving " << _file_key.stringRepr() << std::endl;
       if (is_forever)
-        return false;
+        return reportSaveFailure(world, "Could not find object UID " + std::to_string(uid) + ".");
     }
     else
     {
@@ -786,10 +831,7 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
         {
           auto* object = std::get<selected_object_type>(model.value());
           if (!object->hasValidCoverage())
-          {
-            LogError << "[Forever ADT] No verified placement bounds for UID " << uid << std::endl;
-            return false;
-          }
+            return reportSaveFailure(world, "Could not verify placement bounds for object UID " + std::to_string(uid) + ".");
           auto const bounds = object->getCoverageExtents();
           auto const asset = object->instance_model()->file_key().fileDataID();
           if (asset) forever_save.object_file_ids.emplace(uid, asset);
@@ -1187,9 +1229,7 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
     }
     catch (std::exception const& error)
     {
-      LogError << "[ModernADT][Save] Split ADT save failed for \""
-               << _file_key.stringRepr() << "\": " << error.what() << std::endl;
-      return false;
+      return reportSaveFailure(world, error.what());
     }
   }
   else

@@ -58,7 +58,8 @@ public:
              , bool use_big_alphamaps, bool do_not_fix_alpha_map, bool do_not_convert_alphamaps
              , Noggit::NoggitRenderContext context, MapChunkHeader const& header);
 
-  int addTexture(scoped_blp_texture_reference texture);
+  enum class LayerSource { Editor, Loaded };
+  int addTexture(scoped_blp_texture_reference texture, LayerSource source = LayerSource::Editor);
   void eraseTexture(size_t id);
   void eraseTextures();
   // return true if at least 1 texture has been erased

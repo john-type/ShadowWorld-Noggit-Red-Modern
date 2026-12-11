@@ -4455,6 +4455,13 @@ void MapView::save(save_mode mode)
 
     bool tiles_saved = false;
     std::vector<TileIndex> saved_tiles;
+    auto report_save_failure = [this](QString const& reason) {
+      _main_window->statusBar()->showMessage("Map save incomplete", 10000);
+      QMessageBox warning(QMessageBox::Warning, "Map save incomplete",
+        reason + "\n\nKeep the map open and retry after resolving the error.", QMessageBox::Ok, this);
+      warning.setTextFormat(Qt::PlainText);
+      warning.exec();
+    };
     try
     {
       if (retail)
@@ -4476,10 +4483,10 @@ void MapView::save(save_mode mode)
       }
       if (!tiles_saved)
       {
-        _main_window->statusBar()->showMessage("Map save incomplete", 10000);
-        QMessageBox::warning(this, "Map save incomplete",
-          "One or more tiles could not be saved. Failed tiles remain marked as changed.\n\n"
-          "Keep the map open and check log.txt for the failing tile and reason before retrying.");
+        auto const& reason = _world->mapIndex.lastSaveFailure();
+        report_save_failure(reason.empty()
+          ? QString("One or more tiles could not be saved. See log.txt for details.")
+          : QString::fromStdString(reason));
         return;
       }
       // Update the WDL only after every requested tile has been saved.
@@ -4495,10 +4502,7 @@ void MapView::save(save_mode mode)
     catch (std::exception const& error)
     {
       LogError << "[Map Save] Save incomplete: " << error.what() << std::endl;
-      _main_window->statusBar()->showMessage("Map save incomplete", 10000);
-      QMessageBox::warning(this, "Map save incomplete",
-        QString("Saving failed: %1\n\nKeep the map open and retry after resolving the error.")
-          .arg(QString::fromUtf8(error.what())));
+      report_save_failure(QString::fromUtf8(error.what()));
       return;
     }
 

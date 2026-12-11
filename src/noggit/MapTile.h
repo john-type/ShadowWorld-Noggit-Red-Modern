@@ -109,7 +109,10 @@ public:
 	void CropWater();
   bool saveTile(World* world, derived_save_policy derived = derived_save_policy::rebuild,
                 Noggit::Formats::ADT::ForeverSaveBatch* batch = nullptr);
+  std::string const& lastSaveFailure() const { return _last_save_failure; }
+  bool validateForeverObjectEdits(World const* world);
   void completeForeverSave();
+  bool hasPendingForeverEdits() const;
   void markForeverObjectEdited(std::uint32_t uid);
   std::set<std::uint32_t> const& foreverObjectEdits() const { return _forever_object_edits; }
   void markForeverLiquidEdited();
@@ -117,6 +120,8 @@ public:
 private:
   bool save(World* world, bool save_using_mclq_liquids, derived_save_policy derived,
             Noggit::Formats::ADT::ForeverSaveBatch* batch);
+  bool reportSaveFailure(World const* world, std::string const& reason);
+  std::string _last_save_failure;
 
 public:
 

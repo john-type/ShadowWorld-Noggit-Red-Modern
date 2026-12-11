@@ -181,6 +181,7 @@ namespace
       std::size_t unnamed_m2 = 0;
       std::size_t unnamed_wmo = 0;
       auto const context = world->getRenderContext();
+      bool const native_attachment = client_data->version() == BlizzardArchive::ClientVersion::FOREVER;
 
       for (auto const& placement : m2_placements)
       {
@@ -199,7 +200,7 @@ namespace
 
         BlizzardArchive::Listfile::FileKey key(path, placement.nameID);
         tile->add_model(world->add_model_instance(
-          ModelInstance(key, &placement, context), tile->tile_is_being_reloaded(), false));
+          ModelInstance(key, &placement, context), tile->tile_is_being_reloaded(), false, native_attachment));
         ++loaded_m2;
       }
 
@@ -226,7 +227,7 @@ namespace
         if (auto it = retail_wmos.find(placement.uniqueID); it != retail_wmos.end())
           instance.set_retail_source(std::move(it->second));
         tile->add_model(world->add_wmo_instance(
-          std::move(instance), tile->tile_is_being_reloaded(), false));
+          std::move(instance), tile->tile_is_being_reloaded(), false, native_attachment));
         ++loaded_wmo;
       }
 

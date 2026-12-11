@@ -36,7 +36,7 @@ void TileRecalculateNormalsNode::compute()
   {
     for (int j = 0; j < 16; ++j)
     {
-      world->recalc_norms(tile->getChunk(i, j));
+      world->recalc_norms(tile->getChunk(i, j), true);
     }
   }
 

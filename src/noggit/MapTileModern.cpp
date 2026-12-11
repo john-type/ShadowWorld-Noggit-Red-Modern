@@ -553,7 +553,8 @@ namespace
 
       BlizzardArchive::Listfile::FileKey const texture_key(texture_path,
                                                             source_layer.file_data_id);
-      int const added_layer = chunk->addTexture(scoped_blp_texture_reference(texture_key, context));
+      int const added_layer = chunk->texture_set->addTexture(
+        scoped_blp_texture_reference(texture_key, context), TextureSet::LayerSource::Loaded);
       if (added_layer != static_cast<int>(layer_index))
       {
         LogError << "[ModernADT] Modern terrain texture layer order mismatch: expected "
@@ -639,9 +640,9 @@ void MapTile::finishLoadingShadowlandsTerrainOnly()
   if (finished)
     return;
 
-  BlizzardArchive::ClientFile root_file(
-    _file_key,
-    Noggit::Application::NoggitApplication::instance()->clientData());
+  auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
+  bool const is_forever = client_data->version() == BlizzardArchive::ClientVersion::FOREVER;
+  BlizzardArchive::ClientFile root_file(_file_key, client_data);
 
   auto const* data = root_file.getBuffer();
   auto const file_size = root_file.getSize();
@@ -701,6 +702,8 @@ void MapTile::finishLoadingShadowlandsTerrainOnly()
 
     auto* chunk = mChunks[x][z].get();
     rebuild_modern_chunk_geometry(chunk, this, raw_height);
+    if (is_forever)
+      chunk->captureSavedHeights();
 
     bool const emit_diag = (index.x == 34 && index.z == 49 && next_chunk < 4);
     if (emit_diag)

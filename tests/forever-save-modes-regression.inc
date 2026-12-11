@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -11,6 +13,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <noggit/MapHeaders.h>
+#include <noggit/Alphamap.hpp>
 
 namespace
 {
@@ -22,6 +26,15 @@ namespace
   std::vector<int> staged, published, completed, refreshed;
   unsigned batches = 0;
   bool failCommit = false;
+
+  void clearWrites()
+  {
+    staged.clear();
+    published.clear();
+    completed.clear();
+    refreshed.clear();
+    batches = 0;
+  }
 }
 
 namespace Noggit::Formats::ADT
@@ -41,32 +54,160 @@ namespace Noggit::Formats::ADT
 enum class derived_save_policy { rebuild };
 constexpr auto rebuild = derived_save_policy::rebuild;
 struct World;
+struct MapTile;
+static constexpr std::size_t mapbufsize = 145;
 struct TileIndex
 {
   int x, z;
   bool is_valid() const { return x >= 0 && x < 3 && z == 0; }
 };
 
+namespace Noggit { enum class NoggitRenderContext { MAP_VIEW }; }
+namespace BlizzardArchive
+{
+  enum class ClientVersion { WOTLK, RETAIL, FOREVER };
+  namespace Listfile
+  {
+    struct FileKey
+    {
+      std::string path;
+      unsigned id;
+    };
+  }
+  struct ClientData
+  {
+    struct ListfileSource
+    {
+      std::string getPath(unsigned id) const { return id ? "terrain-" + std::to_string(id) : std::string{}; }
+    } list;
+    ClientVersion version() const { return ClientVersion::FOREVER; }
+    ListfileSource const* listfile() const { return &list; }
+    bool exists(Listfile::FileKey const&) const { return true; }
+    static std::string normalizeFilenameInternal(std::string filename) { return filename; }
+  };
+}
+namespace Noggit::Application
+{
+  struct NoggitApplication
+  {
+    BlizzardArchive::ClientData data;
+    static NoggitApplication* instance() { static NoggitApplication app; return &app; }
+    BlizzardArchive::ClientData* clientData() { return &data; }
+  };
+}
+
+struct scoped_blp_texture_reference
+{
+  scoped_blp_texture_reference(BlizzardArchive::Listfile::FileKey const&, Noggit::NoggitRenderContext) {}
+  scoped_blp_texture_reference* operator->() { return this; }
+  void wait_until_loaded() {}
+};
+struct layer_info { unsigned flags = 0, effectID = 0xffffffff; };
+struct texture_heightmapping_data { unsigned uvScale = 0; float heightScale = 0, heightOffset = 1; };
+struct tmp_edit_alpha_values { std::array<std::array<float, 4096>, MAX_TEXTURE_LAYERS> map; };
+struct MapChunk;
+
+struct TextureSet
+{
+  enum class LayerSource { Editor, Loaded };
+  MapChunk* _chunk;
+  std::size_t nTextures = 0;
+  std::vector<scoped_blp_texture_reference> textures;
+  std::array<layer_info, MAX_TEXTURE_LAYERS> _layers_info;
+  std::array<std::unique_ptr<Alphamap>, MAX_ALPHAMAPS> alphamaps;
+  std::unique_ptr<tmp_edit_alpha_values> tmp_edit_values;
+  bool _need_lod_texture_map_update = false;
+  explicit TextureSet(MapChunk* owner) : _chunk(owner) {}
+  int addTexture(scoped_blp_texture_reference texture, LayerSource source = LayerSource::Editor);
+  std::size_t num() const { return nTextures; }
+  layer_info* getMCLYEntries() { return _layers_info.data(); }
+  auto* getAlphamaps() { return &alphamaps; }
+  void resetHeightMapping(std::size_t) {}
+  void setHeightMappingData(std::size_t, texture_heightmapping_data) {}
+  void setHeightTextureOverride(std::size_t, std::unique_ptr<scoped_blp_texture_reference>) {}
+};
+
+struct MapChunk
+{
+  MapTile* mt;
+  bool first;
+  int px, py;
+  std::unique_ptr<TextureSet> texture_set;
+  glm::vec3 mVertices[mapbufsize]{};
+  std::unique_ptr<std::array<float, mapbufsize>> _saved_heights;
+  unsigned _chunk_update_flags = 0, _save_edit_flags = 0;
+  std::uint32_t _detail_doodad_stamp = 1;
+  bool _doodad_mapping_needs_update = false;
+  bool _terrain_normals_pending = false;
+
+  MapChunk(MapTile* tile, int x, int y) : mt(tile), first(x == 0 && y == 0), px(x), py(y), texture_set(std::make_unique<TextureSet>(this)) {}
+  void requeueChunkUpdate(unsigned flags);
+  void registerChunkUpdate(unsigned flags);
+  void endChunkUpdates();
+  unsigned getUpdateFlags() const;
+  unsigned saveEditFlags() const;
+  void clearSaveEditFlags();
+  void captureSavedHeights();
+  bool hasUnsavedHeightChange() const;
+  bool hasUnsavedAdjacentHeightChange() const;
+  bool recordedSaveEdits() const;
+  void recordCalculatedNormals(bool explicit_edit);
+  void commitSavedHoleMask();
+  int addTexture(scoped_blp_texture_reference texture);
+};
+
 struct MapTile
 {
   int id;
+  TileIndex index{};
+  World* _world = nullptr;
   std::atomic_bool changed{false};
   bool loaded = true;
   bool failStage = false;
-  std::set<unsigned> edits;
-  std::set<unsigned> const& foreverObjectEdits() const { return edits; }
-  void completeForeverSave()
+  bool failObjectValidation = false;
+  bool _new_split_tile = false;
+  bool _forever_liquid_edited = false;
+  unsigned _chunk_update_flags = 0;
+  std::string _last_save_failure;
+  std::set<unsigned> _forever_object_edits;
+  std::array<std::array<std::unique_ptr<MapChunk>, 16>, 16> mChunks;
+  explicit MapTile(int tile_id) : id(tile_id), index{tile_id % 64, tile_id / 64}
   {
-    completed.push_back(id);
-    edits.clear();
+    for (unsigned y = 0; y < 16; ++y)
+      for (unsigned x = 0; x < 16; ++x)
+        mChunks[y][x] = std::make_unique<MapChunk>(this, x, y);
   }
+  std::set<unsigned> const& foreverObjectEdits() const { return _forever_object_edits; }
+  std::string const& lastSaveFailure() const { return _last_save_failure; }
+  World* getWorld() const { return _world; }
+  void completeForeverSave();
+  bool hasPendingForeverEdits() const;
+  bool loading_failed() const { return false; }
+  MapChunk* getChunk(int x, int y) const { return mChunks[y][x].get(); }
+  void markForeverObjectEdited(std::uint32_t uid);
+  void markForeverLiquidEdited();
+  void registerChunkUpdate(unsigned flags);
+  void endChunkUpdates();
   void initEmptyChunks() { throw std::logic_error("Forever must not rebuild a tile on save"); }
   struct FileKey { std::string filepath() const { return "test.adt"; } };
   FileKey file_key() const { return {}; }
+  bool validateForeverObjectEdits(World const*)
+  {
+    if (!failObjectValidation) return true;
+    _last_save_failure = "Azeroth tile (" + std::to_string(index.x) + "," + std::to_string(index.z)
+      + "): unresolved native placement during final validation";
+    return false;
+  }
   bool saveTile(World*, derived_save_policy, Noggit::Formats::ADT::ForeverSaveBatch* batch = nullptr)
   {
     staged.push_back(id);
-    if (failStage) return false;
+    _last_save_failure.clear();
+    if (failStage)
+    {
+      _last_save_failure = "Azeroth tile (" + std::to_string(index.x) + "," + std::to_string(index.z)
+        + "): simulated native save failure (dirty flags retained)";
+      return false;
+    }
     if (changed.load())
     {
       if (batch)
@@ -80,6 +221,8 @@ struct MapTile
     return true;
   }
 };
+
+void MapChunk::commitSavedHoleMask() { if (first) completed.push_back(mt->id); }
 
 // The extracted definitions include the legacy branch, which must stay unused.
 struct QFile
@@ -96,29 +239,26 @@ namespace Noggit::Project
     static CurrentProject* get() { static CurrentProject project; return &project; }
   };
 }
-namespace BlizzardArchive
-{
-  struct ClientData
-  {
-    static std::string normalizeFilenameInternal(std::string filename) { return filename; }
-  };
-}
-std::ostringstream Log;
-
+std::ostringstream Log, LogError, LogDebug;
+struct MapIndex;
 struct World
 {
+  MapIndex& mapIndex;
   struct Horizon
   {
     void update_horizon_tile(MapTile* tile) { refreshed.push_back(tile->id); }
   } horizon;
+  std::string coverageError;
   unsigned drains = 0;
   void wait_for_all_tile_updates() { ++drains; }
+  std::string const& nativeObjectCoverageError() const { return coverageError; }
+  void recalc_norms(MapChunk* chunk) { chunk->recordCalculatedNormals(false); }
+  void updateVertexCenter() {}
 };
 
 namespace
 {
   bool isForeverClient() { return true; }
-  bool canSaveForeverCoverage(World*) { return true; }
 }
 
 struct MapIndex
@@ -129,68 +269,236 @@ struct MapIndex
     unsigned flags = 1;
   };
   std::array<std::array<Entry, 64>, 64> mTiles;
+  std::string basename = "Azeroth";
   bool changed = false;
   unsigned wdtChecks = 0;
+  std::string _last_save_failure;
 
   MapIndex()
   {
     for (int x = 0; x < 3; ++x)
-    {
-      mTiles[0][x].tile = std::make_unique<MapTile>();
-      mTiles[0][x].tile->id = x;
-    }
+      mTiles[0][x].tile = std::make_unique<MapTile>(x);
   }
   std::vector<MapTile*> loaded_tiles()
   {
     std::vector<MapTile*> result;
-    for (auto const& entry : mTiles[0])
-      if (entry.tile && entry.tile->loaded) result.push_back(entry.tile.get());
+    for (auto const& row : mTiles)
+      for (auto const& entry : row)
+        if (entry.tile && entry.tile->loaded) result.push_back(entry.tile.get());
     return result;
   }
   void ensureModernWdtInProject() { check(!changed, "Unexpected topology change"); ++wdtChecks; }
   void save() { throw std::logic_error("Unexpected WDT rebuild"); }
   void saveMaxUID() {}
   bool tileLoaded(TileIndex const& tile) const { return mTiles[tile.z][tile.x].tile->loaded; }
+  MapTile* getTile(TileIndex const& tile) const
+  {
+    return tile.is_valid() ? mTiles[tile.z][tile.x].tile.get() : nullptr;
+  }
+  bool canSaveForeverCoverage(World*);
+  MapTile* loadTile(TileIndex const& tile) { return mTiles[tile.z][tile.x].tile.get(); }
+  void setChanged(TileIndex const& tile);
+  void setChanged(MapTile* tile);
+  std::string const& lastSaveFailure() const { return _last_save_failure; }
   bool saveall(World*, derived_save_policy);
-  bool saveForeverLoadedTiles(World*, derived_save_policy, bool);
+  bool saveForeverLoadedTiles(World*, derived_save_policy);
   bool saveTile(TileIndex const&, World*, bool, derived_save_policy);
   bool saveChanged(World*, bool, derived_save_policy);
 };
 
-// PRODUCTION MAPINDEX SAVE METHODS
+struct TerrainRenderFixture
+{
+  enum { GL_TEXTURE0, GL_TEXTURE_2D_ARRAY, GL_RGB, GL_UNSIGNED_BYTE };
+  struct TextureUpload
+  {
+    unsigned allocations = 0;
+    void activeTexture(int) {}
+    void bindTexture(int, unsigned) {}
+    void texImage3D(auto...) { ++allocations; }
+  } gl;
+  MapTile* _map_tile;
+  bool _alphamap_extended = false;
+  unsigned _alphamap_tex = 1;
+  void ensureAlphaStorage();
+};
 
-int main()
+namespace ActionFlags { constexpr unsigned eCHUNKS_TERRAIN = 1; }
+struct TerrainActionFixture
+{
+  struct MapView { World* world; World* getWorld() const { return world; } };
+  MapView* _map_view;
+  unsigned _flags = ActionFlags::eCHUNKS_TERRAIN;
+  std::vector<std::pair<MapChunk*, std::array<float, 145 * 3>>> _chunk_terrain_pre, _chunk_terrain_post;
+  void apply(bool redo);
+};
+
+// PRODUCTION EDIT AND SAVE METHODS
+
+void testLoadedLayersAndUndo()
 {
   MapIndex map;
-  World world;
+  World world{map};
+  MapTile& current = *map.mTiles[0][0].tile;
+  MapTile& neighbor = *map.mTiles[0][1].tile;
+  auto const context = Noggit::NoggitRenderContext::MAP_VIEW;
+  ModernTexChunk tex0;
+  for (unsigned index = 0; index < 6; ++index)
+  {
+    ModernTextureLayer layer;
+    layer.file_data_id = 800200 + index;
+    layer.effect_id = 100 + index;
+    if (index)
+    {
+      layer.flags = FLAG_USE_ALPHA;
+      layer.alpha_offset = tex0.mcal.size();
+      tex0.mcal.insert(tex0.mcal.end(), 4096, 50 + index);
+    }
+    tex0.layers.push_back(layer);
+  }
+  auto bindAndRender = [&](MapTile* tile) {
+    tile->_world = &world;
+    auto* chunk = tile->getChunk(0, 0);
+    TerrainRenderFixture render{};
+    render._map_tile = tile;
+    render.ensureAlphaStorage();
+    check(render.gl.allocations == 0, "No layers require extra storage before TEX0 binding");
+    check(bind_modern_texture_layers(chunk, tex0, context, false, 0) == tex0.layers.size(),
+          "Modern texture binding lost layers");
+    check(chunk->texture_set->getMCLYEntries()[5].effectID == 105
+            && chunk->texture_set->getAlphamaps()->at(4)->getAlpha(4095) == 55
+            && chunk->texture_set->_need_lod_texture_map_update,
+          "Modern texture binding lost effect IDs, alpha data or render invalidation");
+    check(!chunk->saveEditFlags() && !chunk->_doodad_mapping_needs_update && !tile->changed,
+          "Native texture binding must not mark a tile as authored");
+    render.ensureAlphaStorage();
+    render.ensureAlphaStorage();
+    check(render._alphamap_extended && render.gl.allocations == 1,
+          "Extended native texture layers were not allocated exactly once");
+    for (auto& row : tile->mChunks)
+      for (auto& entry : row)
+      {
+        check(entry->getUpdateFlags() & ChunkUpdateFlags::ALPHAMAP, "Extended layers need a full tile re-upload");
+        check(!entry->saveEditFlags(), "Render upload leaked into authored texture flags");
+        entry->endChunkUpdates();
+        entry->captureSavedHeights();
+      }
+    tile->endChunkUpdates();
+    check(!tile->hasPendingForeverEdits() && !tile->changed, "The loaded/rendered tile should remain clean");
+  };
+  auto loadRows = [&](int start, int end) {
+    for (int z = start; z < end; ++z)
+      for (int x = 0; x < 5; ++x)
+      {
+        auto& entry = map.mTiles[z][x];
+        if (!entry.tile)
+          entry.tile = std::make_unique<MapTile>(z * 64 + x);
+        bindAndRender(entry.tile.get());
+      }
+  };
+  loadRows(0, 5);
+  Log.str("");
+  check(map.saveChanged(&world, false, rebuild)
+          && Log.str().find("25 loaded tile(s), 0 changed tile(s)") != std::string::npos,
+        "The first viewport should report 25 loaded tiles and no edits");
+  loadRows(5, 7);
+  Log.str("");
+  check(map.saveChanged(&world, false, rebuild) && map.saveall(&world, rebuild)
+          && map.saveTile({0, 0}, &world, false, rebuild), "No-edit save mode failed");
+  check(Log.str().find("35 loaded tile(s), 0 changed tile(s)") != std::string::npos,
+        "Streaming in more neighbors should report 35 loaded tiles and no edits");
+  check(staged.empty() && published.empty() && completed.empty() && batches == 0,
+        "Load/render without an edit staged or wrote a tile");
+
+  auto* edited = neighbor.getChunk(0, 0);
+  auto const texture = BlizzardArchive::Listfile::FileKey{"", 800300};
+  check(edited->addTexture(scoped_blp_texture_reference(texture, context)) == 6,
+        "Adding an editor texture layer failed");
+  edited->endChunkUpdates();
+  check(neighbor.hasPendingForeverEdits() && (edited->saveEditFlags() & ChunkUpdateFlags::ALPHAMAP)
+          && edited->_doodad_mapping_needs_update,
+        "Editor texture change did not survive the render-queue reset");
+  check(map.saveChanged(&world, false, rebuild), "Edited texture did not save");
+  check(published == std::vector{1} && staged == published && !neighbor.hasPendingForeverEdits(),
+        "Texture save wrote the wrong tile or retained stale flags");
+
+  auto* sculpted = current.getChunk(15, 0);
+  TerrainActionFixture::MapView view{&world};
+  TerrainActionFixture action{&view};
+  std::array<float, 145 * 3> original{};
+  auto modified = original;
+  modified[1] = 0.5f;
+  action._chunk_terrain_pre.emplace_back(sculpted, original);
+  action._chunk_terrain_post.emplace_back(sculpted, modified);
+  clearWrites();
+  action.apply(true);
+  sculpted->endChunkUpdates();
+  auto* seam = neighbor.getChunk(0, 0);
+  seam->recordCalculatedNormals(false);
+  check(sculpted->hasUnsavedHeightChange() && (seam->saveEditFlags() & ChunkUpdateFlags::NORMALS)
+          && neighbor.hasPendingForeverEdits(), "A cross-tile seam did not keep derived normals for the edited height");
+  action.apply(false);
+  check(!current.hasPendingForeverEdits() && !neighbor.hasPendingForeverEdits(),
+        "Undo back to saved heights left pending terrain or neighbor normals");
+  check(map.saveChanged(&world, false, rebuild) && staged.empty() && batches == 0,
+        "A restored edit staged or published a tile");
+
+  action.apply(true);
+  check(current.hasPendingForeverEdits(), "Redo did not become a persistent edit");
+  Log.str("");
+  check(map.saveChanged(&world, false, rebuild) && published == std::vector{0}
+          && sculpted->mVertices[0].y == 0.5f && !current.hasPendingForeverEdits(),
+        "Redo did not establish a new saved height snapshot");
+  check(Log.str().find("35 loaded tile(s), 1 changed tile(s)") != std::string::npos,
+        "The localized sculpt should save exactly one of the 35 loaded tiles");
+  clearWrites();
+  action.apply(false);
+  check(current.hasPendingForeverEdits() && sculpted->mVertices[0].y == 0.0f,
+        "Undo after a successful save failed to become a fresh edit");
+  check(map.saveall(&world, rebuild) && published == std::vector{0} && batches == 1,
+        "Undo after a successful save did not persist");
+  staged.clear();
+  check(map.saveChanged(&world, false, rebuild) && map.saveall(&world, rebuild)
+          && staged.empty() && batches == 1, "Repeat save wrote a completed terrain edit");
+}
+
+void testSaveModeSelectionAndFailures()
+{
+  clearWrites();
+  MapIndex map;
+  World world{map};
   auto& current = *map.mTiles[0][0].tile;
   auto& neighbor = *map.mTiles[0][1].tile;
   auto& distant = *map.mTiles[0][2].tile;
+  for (auto* tile : {&current, &neighbor, &distant}) tile->_world = &world;
   distant.loaded = false;
 
+  world.coverageError = "Azeroth tile (1,0): unresolved placement 1234";
+  check(!map.saveall(&world, rebuild) && staged.empty() && map.wdtChecks == 0
+          && map.lastSaveFailure().find(world.coverageError) != std::string::npos,
+        "Object coverage failure did not block staging with the source tile and reason");
+  world.coverageError.clear();
+  world.drains = 0;
   check(map.saveChanged(&world, false, rebuild), "No-edit Save Changed failed");
   check(staged.empty() && published.empty() && completed.empty(), "No-edit Save Changed touched tile data");
   check(world.drains == 1 && map.wdtChecks == 1, "No-edit Save Changed skipped its preflight");
 
-  neighbor.changed = true;
+  neighbor.getChunk(0, 0)->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP);
   check(map.saveChanged(&world, false, rebuild), "Save Changed failed");
   check(staged == std::vector{1} && published == staged && completed == staged && refreshed == staged,
         "Save Changed did not publish just the changed loaded tile");
   check(!neighbor.changed && batches == 1, "Save Changed did not complete");
 
-  current.changed = true;
-  distant.changed = true;
+  current.getChunk(0, 0)->registerChunkUpdate(ChunkUpdateFlags::FLAGS);
+  distant.getChunk(0, 0)->registerChunkUpdate(ChunkUpdateFlags::FLAGS);
   staged.clear();
   check(map.saveall(&world, rebuild), "Save All failed");
-  check(staged == std::vector{0, 1} && published == std::vector{0} && distant.changed,
-        "Save All did not process exactly the loaded tiles");
+  check(staged == std::vector{0} && published == staged && distant.changed,
+        "Save All did not process exactly the pending loaded tiles");
   check(batches == 2 && !current.changed, "Save All did not complete");
 
   distant.loaded = true;
-  current.changed = true;
-  current.edits.insert(65746653);
-  neighbor.changed = true;
-  neighbor.edits = current.edits;
+  current.markForeverObjectEdited(65746653);
+  neighbor.markForeverObjectEdited(65746653);
   staged.clear();
   auto const wdtBefore = map.wdtChecks;
   bool refused = false;
@@ -202,15 +510,24 @@ int main()
   check(refused && staged.empty() && map.wdtChecks == wdtBefore && current.changed && neighbor.changed,
         "Save Current did not refuse cross-tile UID edits before publication");
 
-  neighbor.edits.clear();
+  neighbor._forever_object_edits.clear();
   published.clear();
+  current.failStage = true;
+  check(!map.saveTile({0, 0}, &world, false, rebuild)
+          && map.lastSaveFailure().find("Azeroth tile (0,0): simulated native save failure") != std::string::npos
+          && current.hasPendingForeverEdits(),
+        "Save Current did not propagate the current tile's failure reason and retain its edit");
+  current.failStage = false;
+  staged.clear();
   check(map.saveTile({0, 0}, &world, false, rebuild), "Single-tile Save Current failed");
-  check(staged == std::vector{0} && published == staged && !current.changed && neighbor.changed,
+  check(staged == std::vector{0} && published == staged && !current.changed && neighbor.changed
+          && map.lastSaveFailure().empty(),
         "Save Current affected other tiles");
 
-  current.changed = true;
-  current.edits = {10};
-  neighbor.edits = {20};
+  current.markForeverObjectEdited(10);
+  neighbor.markForeverObjectEdited(20);
+  current.getChunk(0, 0)->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP);
+  neighbor.getChunk(0, 0)->registerChunkUpdate(ChunkUpdateFlags::HOLES);
   neighbor.failStage = true;
   staged.clear();
   published.clear();
@@ -219,11 +536,23 @@ int main()
   check(!map.saveChanged(&world, false, rebuild), "A staging failure should fail Save Changed");
   check(staged == std::vector{0, 1} && published.empty() && completed.empty() && refreshed.empty(),
         "Staging failure published or completed an earlier tile");
-  check(current.changed && neighbor.changed && current.edits == std::set<unsigned>{10}
-        && neighbor.edits == std::set<unsigned>{20} && batches == 2,
+  check(map.lastSaveFailure().find("Azeroth tile (1,0): simulated native save failure") != std::string::npos,
+        "Save Changed lost the tile and validation reason from the failed staging operation");
+  check(current.changed && neighbor.changed && current.foreverObjectEdits() == std::set<unsigned>{10}
+        && neighbor.foreverObjectEdits() == std::set<unsigned>{20} && batches == 2
+        && (current.getChunk(0, 0)->saveEditFlags() & ChunkUpdateFlags::ALPHAMAP)
+        && (neighbor.getChunk(0, 0)->saveEditFlags() & ChunkUpdateFlags::HOLES),
         "Staging failure discarded pending edits");
 
   neighbor.failStage = false;
+  neighbor.failObjectValidation = true;
+  staged.clear();
+  check(!map.saveChanged(&world, false, rebuild) && staged == std::vector{0, 1, 2}
+          && published.empty() && completed.empty() && current.hasPendingForeverEdits()
+          && neighbor.hasPendingForeverEdits() && distant.hasPendingForeverEdits()
+          && map.lastSaveFailure().find("Azeroth tile (1,0): unresolved native placement") != std::string::npos,
+        "Final object validation committed an incomplete batch or discarded the failure reason");
+  neighbor.failObjectValidation = false;
   failCommit = true;
   refused = false;
   try { map.saveall(&world, rebuild); }
@@ -234,7 +563,13 @@ int main()
   failCommit = false;
   check(map.saveChanged(&world, false, rebuild), "Retry after staging or commit failure failed");
   check(published == std::vector{0, 1, 2} && completed == published && refreshed == published
-        && !current.changed && !neighbor.changed && !distant.changed,
+        && !current.changed && !neighbor.changed && !distant.changed && map.lastSaveFailure().empty(),
         "Retry did not publish and complete every affected tile together");
-  std::cout << "Forever Save Changed, Save All and Save Current passed\n";
+}
+
+int main()
+{
+  testLoadedLayersAndUndo();
+  testSaveModeSelectionAndFailures();
+  std::cout << "Forever tile load, edit epochs, Save Changed, Save All and Save Current passed\n";
 }

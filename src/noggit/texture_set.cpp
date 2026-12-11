@@ -261,7 +261,7 @@ void TextureSet::copyHeightMapping(std::size_t target, std::size_t source)
   heightMappingDataOverrides[target] = heightMappingDataOverrides[source];
 }
 
-int TextureSet::addTexture (scoped_blp_texture_reference texture)
+int TextureSet::addTexture (scoped_blp_texture_reference texture, LayerSource source)
 {
   int texLevel = -1;
 
@@ -288,10 +288,13 @@ int TextureSet::addTexture (scoped_blp_texture_reference texture)
     {
       tmp_edit_values->map[0].fill(255.f);
     }
-  }
 
-  _chunk->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP); 
-  _need_lod_texture_map_update = true;
+    if (source == LayerSource::Loaded)
+      _chunk->requeueChunkUpdate(ChunkUpdateFlags::ALPHAMAP);
+    else
+      _chunk->registerChunkUpdate(ChunkUpdateFlags::ALPHAMAP);
+    _need_lod_texture_map_update = true;
+  }
 
   return texLevel;
 }

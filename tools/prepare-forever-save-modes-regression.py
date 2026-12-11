@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Compile the production MapIndex save modes without editor UI or filesystem I/O."""
+"""Exercise the production tile edit and save lifecycle without UI or filesystem I/O."""
 
 import argparse
 from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "src/noggit"
 
 
 def extract(source, start, following):
@@ -13,16 +14,52 @@ def extract(source, start, following):
     return source[first:source.index(following, first + len(start))]
 
 
+def read(name):
+    return (SOURCE / name).read_text(encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    source = (ROOT / "src/noggit/map_index.cpp").read_text(encoding="utf-8")
     fixture = (ROOT / "tests/forever-save-modes-regression.inc").read_text(encoding="utf-8")
-    declarations, tests = fixture.split("// PRODUCTION MAPINDEX SAVE METHODS")
+    declarations, tests = fixture.split("// PRODUCTION EDIT AND SAVE METHODS")
+    index = read("map_index.cpp")
+    chunk = read("MapChunk.cpp")
+    tile = read("MapTile.cpp")
+    modern = read("MapTileModern.cpp")
+    alpha = read("Alphamap.cpp")
+    action = read("Action.cpp").split("void Noggit::Action::undo(bool redo)", 1)[1]
+    render = extract(
+        read("rendering/TileRender.cpp"),
+        "    // grow the alphamap array",
+        "\n    for (int i = 0; i < 256; ++i)\n    {\n      int chunk_x",
+    )
+    undo = extract(
+        action, "  if (_flags & ActionFlags::eCHUNKS_TERRAIN)", "  if (_flags & ActionFlags::eCHUNKS_TEXTURE)"
+    )
+    track_normals = extract(
+        chunk, "  if (_saved_heights && !explicit_edit)", "void MapChunk::updateNormalsData()"
+    )
     methods = (
-        extract(source, "bool MapIndex::saveall ", "void MapIndex::save()"),
-        extract(source, "bool MapIndex::saveTile(", "bool MapIndex::hasAGlobalWMO()"),
+        extract(read("MapChunk.h"), "enum ChunkUpdateFlags", "class MapChunk"),
+        extract(index, "bool MapIndex::canSaveForeverCoverage(", "MapIndex::TileRange<false>"),
+        extract(index, "bool MapIndex::saveall ", "void MapIndex::save()"),
+        extract(index, "bool MapIndex::saveTile(", "bool MapIndex::hasAGlobalWMO()"),
+        extract(index, "void MapIndex::setChanged(const TileIndex&", "void MapIndex::unsetChanged("),
+        extract(chunk, "int MapChunk::addTexture(", "bool MapChunk::switchTexture("),
+        extract(chunk, "void MapChunk::requeueChunkUpdate(", "bool MapChunk::doodadMappingNeedsUpdate()"),
+        chunk[chunk.index("void MapChunk::endChunkUpdates()"):],
+        extract(tile, "void MapTile::markForeverObjectEdited(", "bool MapTile::saveTile("),
+        extract(tile, "void MapTile::registerChunkUpdate(", "std::array<float, 145 * 256 * 4>& MapTile::getChunkHeightmapBuffer()"),
+        extract(read("texture_set.cpp"), "int TextureSet::addTexture (", "bool TextureSet::replace_texture"),
+        extract(modern, "  struct ModernTextureLayer", "  ModernTex0Data inspect_modern_tex0("),
+        extract(modern, "  std::size_t bind_modern_texture_layers(", "\n}\n\nvoid MapTile::finishLoadingShadowlandsTerrainOnly()"),
+        extract(alpha, "Alphamap::Alphamap()", "Alphamap::Alphamap(BlizzardArchive"),
+        extract(alpha, "void Alphamap::createNew()", "std::vector<uint8_t> Alphamap::compress()"),
+        f"\nvoid MapChunk::recordCalculatedNormals(bool explicit_edit)\n{{\n{track_normals}",
+        f"\nvoid TerrainRenderFixture::ensureAlphaStorage()\n{{\n{render}\n}}\n",
+        f"\nvoid TerrainActionFixture::apply(bool redo)\n{{\n{undo}\n}}\n",
     )
     args.output.write_text("".join((declarations, *methods, tests)), encoding="utf-8")
 

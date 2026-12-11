@@ -317,9 +317,11 @@ public:
   , float radiusInner, int BrushType, bool sculpt) -> void;
 
   // add a m2 instance to the world (needs to be positioned already), return the uid
-  std::uint32_t add_model_instance(ModelInstance model_instance, bool from_reloading, bool action);
+  std::uint32_t add_model_instance(ModelInstance model_instance, bool from_reloading, bool action,
+                                   bool native_attachment = false);
   // add a wmo instance to the world (needs to be positioned already), return the uid
-  std::uint32_t add_wmo_instance(WMOInstance wmo_instance, bool from_reloading, bool action);
+  std::uint32_t add_wmo_instance(WMOInstance wmo_instance, bool from_reloading, bool action,
+                                 bool native_attachment = false);
 
   std::optional<selection_type> get_model(std::uint32_t uid);
   void remove_models_if_needed(std::vector<uint32_t> const& uids);
@@ -335,6 +337,7 @@ public:
   bool loadOriginalObjectCoverage(std::uint32_t uid, std::span<std::array<glm::vec3, 2> const> bounds);
   void detachObjectFromLoadedTiles(SceneObject* object);
   std::string nativeObjectCoverageError();
+  bool hasUnverifiedNativePlacement(std::uint32_t uid) const;
 
   void deleteModelInstance(int uid, bool action);
   void deleteWMOInstance(int uid, bool action);
@@ -395,7 +398,7 @@ public:
 
   glm::vec3 const& vertexCenter();
 
-  void recalc_norms (MapChunk*) const;
+  void recalc_norms (MapChunk*, bool explicit_edit = false) const;
 
   Noggit::VertexSelectionCache getVertexSelectionCache();
   void setVertexSelectionCache(Noggit::VertexSelectionCache& cache);

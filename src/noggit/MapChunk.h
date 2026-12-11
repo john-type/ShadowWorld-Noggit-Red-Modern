@@ -124,6 +124,9 @@ private:
 
   unsigned _chunk_update_flags;
   unsigned _save_edit_flags = 0;
+  std::unique_ptr<std::array<float, mapbufsize>> _saved_heights;
+  bool _terrain_normals_pending = false;
+  bool hasUnsavedAdjacentHeightChange() const;
 
   // Latest loaded/saved 8x8 mask, separate from the editor's coarse holes.
   std::uint64_t _high_res_holes = 0;
@@ -178,7 +181,7 @@ public:
 
   void updateVerticesData();
   void recalcExtents();
-  void recalcNorms();
+  void recalcNorms(bool explicit_edit = false);
   void updateNormalsData();
   glm::vec3 getNeighborVertex(int i, unsigned dir);
 
@@ -261,8 +264,11 @@ public:
   void initMCCV();
 
   void registerChunkUpdate(unsigned flags);
-  unsigned saveEditFlags() const { return _save_edit_flags; }
-  void clearSaveEditFlags() { _save_edit_flags = 0; }
+  void captureSavedHeights();
+  bool hasUnsavedHeightChange() const;
+  unsigned saveEditFlags() const;
+  bool recordedSaveEdits() const;
+  void clearSaveEditFlags();
   void endChunkUpdates();
   unsigned getUpdateFlags() const;
 };

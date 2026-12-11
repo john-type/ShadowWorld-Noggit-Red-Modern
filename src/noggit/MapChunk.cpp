@@ -912,7 +912,7 @@ glm::uvec2 MapChunk::getUnitIndextAt(glm::vec3 pos)
     return unit_index;
 }
 
-void MapChunk::recalcNorms()
+void MapChunk::recalcNorms(bool explicit_edit)
 {
   // 0 - up_left
   // 1 - up_right
@@ -950,8 +950,17 @@ void MapChunk::recalcNorms()
 
   }
 
-  registerChunkUpdate(ChunkUpdateFlags::NORMALS);
-
+  if (_saved_heights && !explicit_edit)
+  {
+    // Preview normals can be refreshed even when Undo restores the saved height.
+    // Persist them only while the terrain they depend on is still edited.
+    _terrain_normals_pending = true;
+    requeueChunkUpdate(ChunkUpdateFlags::NORMALS);
+    if (hasUnsavedAdjacentHeightChange())
+      mt->getWorld()->mapIndex.setChanged(mt);
+  }
+  else
+    registerChunkUpdate(ChunkUpdateFlags::NORMALS);
 }
 
 void MapChunk::updateNormalsData()
@@ -2271,6 +2280,70 @@ void MapChunk::requeueChunkUpdate(unsigned flags)
 {
   _chunk_update_flags |= flags;
   mt->registerChunkUpdate(flags);
+}
+
+void MapChunk::captureSavedHeights()
+{
+  if (!_saved_heights)
+    _saved_heights = std::make_unique<std::array<float, mapbufsize>>();
+  for (std::size_t i = 0; i < _saved_heights->size(); ++i)
+    (*_saved_heights)[i] = mVertices[i].y;
+}
+
+bool MapChunk::hasUnsavedHeightChange() const
+{
+  if (!(_save_edit_flags & ChunkUpdateFlags::VERTEX))
+    return false;
+  if (!_saved_heights)
+    return true;
+  return !std::equal(_saved_heights->begin(), _saved_heights->end(), mVertices,
+    [](float saved, glm::vec3 const& current) { return saved == current.y; });
+}
+
+bool MapChunk::hasUnsavedAdjacentHeightChange() const
+{
+  if (hasUnsavedHeightChange())
+    return true;
+  auto const& map = mt->getWorld()->mapIndex;
+  int const x = static_cast<int>(mt->index.x) * 16 + px;
+  int const z = static_cast<int>(mt->index.z) * 16 + py;
+  for (int cz = std::max(0, z - 1); cz <= std::min(64 * 16 - 1, z + 1); ++cz)
+    for (int cx = std::max(0, x - 1); cx <= std::min(64 * 16 - 1, x + 1); ++cx)
+    {
+      if (cx == x && cz == z)
+        continue;
+      auto const index = TileIndex(cx / 16, cz / 16);
+      auto* tile = map.getTile(index);
+      if (!tile || (tile != mt && (!map.tileLoaded(index) || tile->loading_failed())))
+        continue;
+      auto* chunk = tile->getChunk(cx % 16, cz % 16);
+      if (chunk && chunk->hasUnsavedHeightChange())
+        return true;
+    }
+  return false;
+}
+
+unsigned MapChunk::saveEditFlags() const
+{
+  unsigned flags = _save_edit_flags;
+  if ((flags & ChunkUpdateFlags::VERTEX) && !hasUnsavedHeightChange())
+    flags &= ~ChunkUpdateFlags::VERTEX;
+  if (_terrain_normals_pending && hasUnsavedAdjacentHeightChange())
+    flags |= ChunkUpdateFlags::NORMALS;
+  return flags;
+}
+
+bool MapChunk::recordedSaveEdits() const
+{
+  return _save_edit_flags != 0 || _terrain_normals_pending;
+}
+
+void MapChunk::clearSaveEditFlags()
+{
+  if (_saved_heights && (_save_edit_flags & ChunkUpdateFlags::VERTEX))
+    captureSavedHeights();
+  _save_edit_flags = 0;
+  _terrain_normals_pending = false;
 }
 
 void MapChunk::registerChunkUpdate(unsigned flags)

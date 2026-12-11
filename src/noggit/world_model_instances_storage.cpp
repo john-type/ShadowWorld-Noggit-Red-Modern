@@ -16,7 +16,8 @@ namespace Noggit
 
   }
 
-  std::uint32_t world_model_instances_storage::add_model_instance(ModelInstance instance, bool from_reloading, bool action)
+  std::uint32_t world_model_instances_storage::add_model_instance(ModelInstance instance, bool from_reloading,
+                                                                  bool action, bool native_attachment)
   {
     std::uint32_t uid = instance.uid;
     std::uint32_t uid_after;
@@ -24,9 +25,16 @@ namespace Noggit
     {
       std::lock_guard<std::mutex> const lock (_mutex);
       uid_after = unsafe_add_model_instance_no_world_upd(std::move(instance), action);
+      // The original OBJ0 files already describe membership. A temporary UID
+      // used for viewing a collision must not become a project placement.
+      if (native_attachment && uid_after != uid)
+      {
+        _unverified_native_placements.insert(uid);
+        _unverified_native_placements.insert(uid_after);
+      }
     }
 
-    if (from_reloading || uid_after != uid)
+    if (!native_attachment && (from_reloading || uid_after != uid))
     {
       _world->updateTilesModel(&_m2s.at(uid_after), model_update::add);
     }
@@ -82,7 +90,8 @@ namespace Noggit
   }
 
   
-  std::uint32_t world_model_instances_storage::add_wmo_instance(WMOInstance instance, bool from_reloading, bool action)
+  std::uint32_t world_model_instances_storage::add_wmo_instance(WMOInstance instance, bool from_reloading,
+                                                                bool action, bool native_attachment)
   {
     std::uint32_t uid = instance.uid;
     std::uint32_t uid_after;
@@ -90,9 +99,14 @@ namespace Noggit
     {
       std::lock_guard<std::mutex> const lock(_mutex);
       uid_after = unsafe_add_wmo_instance_no_world_upd(std::move(instance), action);
+      if (native_attachment && uid_after != uid)
+      {
+        _unverified_native_placements.insert(uid);
+        _unverified_native_placements.insert(uid_after);
+      }
     }
 
-    if (from_reloading || uid_after != uid)
+    if (!native_attachment && (from_reloading || uid_after != uid))
     {
       WMOInstance* wmo_instance = &_wmos.at(uid_after);
       _world->updateTilesWMO(wmo_instance, model_update::add);
@@ -316,6 +330,7 @@ namespace Noggit
     _instance_count_per_uid.clear();
     _m2s.clear();
     _wmos.clear();
+    _unverified_native_placements.clear();
   }
 
   std::optional<ModelInstance*> world_model_instances_storage::get_model_instance(std::uint32_t uid)
@@ -470,6 +485,12 @@ namespace Noggit
   bool world_model_instances_storage::uid_duplicates_found() const
   {
     return _uid_duplicates_found.load();
+  }
+
+  bool world_model_instances_storage::has_unverified_native_placement(std::uint32_t uid) const
+  {
+    std::lock_guard<std::mutex> const lock(_mutex);
+    return _unverified_native_placements.contains(uid);
   }
 
   void world_model_instances_storage::upload()

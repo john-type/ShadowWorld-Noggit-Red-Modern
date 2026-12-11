@@ -6,7 +6,7 @@ enable_testing()
 
 set(NOGGIT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../src")
 set(NOGGIT_FOREVER_FIXTURE_DIR "" CACHE PATH "Directory containing the original Forever 71037 azeroth_31_28 split tile")
-set(NOGGIT_FOREVER_WET_FIXTURE_DIR "" CACHE PATH "Directory containing the original Forever 71037 azeroth_31_27 ROOT and LOD")
+set(NOGGIT_FOREVER_WET_FIXTURE_DIR "" CACHE PATH "Directory containing original Forever 71037 Azeroth 31,26/27/30 split tiles")
 function(noggit_test name)
   cmake_parse_arguments(TEST "" "" "ARGS" ${ARGN})
   add_executable(${name} ${TEST_UNPARSED_ARGUMENTS})
@@ -26,8 +26,21 @@ noggit_test(uid_geometry uid_geometry.cpp "${NOGGIT_SOURCE}/noggit/formats/adt/U
 noggit_test(terrain_lod_updater terrain_lod_updater.cpp
   "${NOGGIT_SOURCE}/noggit/formats/adt/TerrainLodUpdater.cpp")
 if(NOGGIT_FOREVER_WET_FIXTURE_DIR)
-  add_test(NAME forever_native_wet_terrain_71037
-    COMMAND terrain_lod_updater --forever-wet "${NOGGIT_FOREVER_WET_FIXTURE_DIR}")
+  foreach(row IN ITEMS 26 27 30)
+    if(EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_${row}.adt"
+        AND EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_${row}_lod.adt")
+      list(APPEND forever_wet_rows "${row}")
+      set(test_suffix "_31_${row}")
+      if(row STREQUAL "27")
+        set(test_suffix "")
+      endif()
+      add_test(NAME "forever_native_wet_terrain_71037${test_suffix}"
+        COMMAND terrain_lod_updater --forever-wet "${NOGGIT_FOREVER_WET_FIXTURE_DIR}" "${row}")
+    endif()
+  endforeach()
+  if(NOT forever_wet_rows)
+    message(WARNING "No matching stock Forever Azeroth 31,26/27/30 ROOT and terrain LOD files found.")
+  endif()
 endif()
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
@@ -47,21 +60,29 @@ if(Python3_Interpreter_FOUND)
   if(NOGGIT_FOREVER_FIXTURE_DIR)
     add_test(NAME forever_native_save_71037 COMMAND forever_native_save "${NOGGIT_FOREVER_FIXTURE_DIR}")
   endif()
-  if(NOGGIT_FOREVER_WET_FIXTURE_DIR)
-    if(EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_27_tex0.adt"
-        AND EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_27_obj0.adt"
-        AND EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_27_obj1.adt")
-      add_test(NAME forever_native_wet_save_71037
-        COMMAND forever_native_save --forever-wet "${NOGGIT_FOREVER_WET_FIXTURE_DIR}")
+  foreach(row IN LISTS forever_wet_rows)
+    if(EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_${row}_tex0.adt"
+        AND EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_${row}_obj0.adt"
+        AND EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_${row}_obj1.adt")
+      set(test_suffix "_31_${row}")
+      if(row STREQUAL "27")
+        set(test_suffix "")
+      endif()
+      add_test(NAME "forever_native_wet_save_71037${test_suffix}"
+        COMMAND forever_native_save --forever-wet "${NOGGIT_FOREVER_WET_FIXTURE_DIR}" "${row}")
     else()
-      message(STATUS "Full wet export regression also needs azeroth_31_27 TEX0, OBJ0, and OBJ1 assets.")
+      message(STATUS "Full wet export regression also needs azeroth_31_${row} TEX0, OBJ0, and OBJ1 assets.")
     endif()
-  endif()
+  endforeach()
   set(save_modes_source "${CMAKE_CURRENT_BINARY_DIR}/forever-save-modes-regression.cpp")
   set(save_modes_tool "${CMAKE_CURRENT_LIST_DIR}/../tools/prepare-forever-save-modes-regression.py")
   add_custom_command(OUTPUT "${save_modes_source}"
     COMMAND "${Python3_EXECUTABLE}" -B "${save_modes_tool}" --output "${save_modes_source}"
     DEPENDS "${save_modes_tool}" "${NOGGIT_SOURCE}/noggit/map_index.cpp"
+      "${NOGGIT_SOURCE}/noggit/Action.cpp" "${NOGGIT_SOURCE}/noggit/Alphamap.cpp"
+      "${NOGGIT_SOURCE}/noggit/MapChunk.cpp" "${NOGGIT_SOURCE}/noggit/MapChunk.h"
+      "${NOGGIT_SOURCE}/noggit/MapTile.cpp" "${NOGGIT_SOURCE}/noggit/MapTileModern.cpp"
+      "${NOGGIT_SOURCE}/noggit/rendering/TileRender.cpp" "${NOGGIT_SOURCE}/noggit/texture_set.cpp"
       "${CMAKE_CURRENT_LIST_DIR}/forever-save-modes-regression.inc"
     VERBATIM)
   noggit_test(forever_save_modes "${save_modes_source}")

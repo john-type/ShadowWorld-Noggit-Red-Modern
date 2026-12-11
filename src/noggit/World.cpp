@@ -919,16 +919,13 @@ void World::delete_selected_models()
 glm::vec3 World::get_ground_height(glm::vec3 pos)
 {
   selection_result hits;
-    
-  for_chunk_at(pos, [&](MapChunk* chunk)
+  if (auto* chunk = getChunkAt(pos))
   {
-      {
-        // ray origin should be independent of the object's current y 
-        glm::vec3 ray_pos(pos.x, chunk->getMaxHeight() + 1.0f, pos.z);
-        math::ray intersect_ray(ray_pos, glm::vec3(0.f, -1.f, 0.f));
-        chunk->intersect(intersect_ray, &hits, true);
-      }
-  });
+    // Keep the ray origin independent of the object's current y.
+    glm::vec3 ray_pos(pos.x, chunk->getMaxHeight() + 1.0f, pos.z);
+    math::ray intersect_ray(ray_pos, glm::vec3(0.f, -1.f, 0.f));
+    chunk->intersect(intersect_ray, &hits, true);
+  }
 
   if (hits.empty())
   {
@@ -1900,10 +1897,10 @@ void World::blurTerrain(glm::vec3 const& pos, float remain, float radius, int Br
     );
 }
 
-void World::recalc_norms (MapChunk* chunk) const
+void World::recalc_norms (MapChunk* chunk, bool explicit_edit) const
 {
     ZoneScoped;
-    chunk->recalcNorms();
+    chunk->recalcNorms(explicit_edit);
 }
 
 bool World::paintTexture(glm::vec3 const& pos, Brush* brush, float strength, float pressure, scoped_blp_texture_reference texture)
@@ -2604,20 +2601,22 @@ WMOInstance* World::addWMOAndGetInstance ( BlizzardArchive::Listfile::FileKey co
 }
 
 
-std::uint32_t World::add_model_instance(ModelInstance model_instance, bool from_reloading, bool action)
+std::uint32_t World::add_model_instance(ModelInstance model_instance, bool from_reloading,
+                                       bool action, bool native_attachment)
 {
   ZoneScoped;
-  return _model_instance_storage.add_model_instance(std::move(model_instance), from_reloading, action);
+  return _model_instance_storage.add_model_instance(std::move(model_instance), from_reloading, action, native_attachment);
 }
 
-std::uint32_t World::add_wmo_instance(WMOInstance wmo_instance, bool from_reloading, bool action)
+std::uint32_t World::add_wmo_instance(WMOInstance wmo_instance, bool from_reloading,
+                                     bool action, bool native_attachment)
 {
   ZoneScoped;
   // Check if WMO has a low resolution model
   // also sets up all attributes currently
   bool haslowres = horizon.wmoHasLowRes(&wmo_instance);
 
-  return _model_instance_storage.add_wmo_instance(std::move(wmo_instance), from_reloading, action);
+  return _model_instance_storage.add_wmo_instance(std::move(wmo_instance), from_reloading, action, native_attachment);
 
   // if (haslowres)
   // {
@@ -2756,6 +2755,11 @@ void World::detachObjectFromLoadedTiles(SceneObject* object)
 std::string World::nativeObjectCoverageError()
 {
   return _tile_update_queue.coverage_error();
+}
+
+bool World::hasUnverifiedNativePlacement(std::uint32_t uid) const
+{
+  return _model_instance_storage.has_unverified_native_placement(uid);
 }
 
 void World::clearTextures(glm::vec3 const& pos)

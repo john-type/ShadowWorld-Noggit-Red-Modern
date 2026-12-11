@@ -1,4 +1,6 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
+#include "ForeverWetFixtures.hpp"
+
 namespace
 {
   namespace Terrain = ForeverTerrain;
@@ -338,14 +340,72 @@ namespace
     return result;
   }
 
-  void checkWetTileSave(std::filesystem::path const& fixture)
+  void checkUnrelatedLiquidSave(ShadowlandsADTBackingStore backing, Noggit::Tests::WetTileFixture const& fixture)
+  {
+    constexpr auto root_part = ShadowlandsADTPart::Root;
+    constexpr auto tex_part = ShadowlandsADTPart::Tex0;
+    auto& root = backing.part(root_part).bytes;
+    auto const root_tables = Terrain::parse(root);
+    auto const* liquid = Terrain::find(root_tables, Terrain::tag("MH2O"));
+    check(liquid, "No MH2O in the regional wet fixture");
+    auto const [wet_x, wet_y] = fixture.water_cell;
+    auto const mh2o_entry = (wet_y / 8 * 16 + wet_x / 8) * 12;
+    std::uint32_t instance = 0;
+    std::memcpy(&instance, liquid->body.data() + mh2o_entry, sizeof(instance));
+    check(instance && instance + 24 <= liquid->body.size(), "No source liquid instance for the fixture cell");
+    auto const offset = liquid->body.data() - root.data() + instance + 2;
+    root.at(offset) = 254;
+    root.at(offset + 1) = 255; // Unsupported LiquidObject 65534.
+
+    ForeverSaveBatch batch;
+    ForeverSaveOptions options;
+    options.batch = &batch;
+    options.prepare_horizon = [](auto const&, auto const&, bool, bool) -> ForeverSaveOptions::HorizonFiles
+    {
+      throw std::runtime_error("An unrelated save queried terrain horizon files");
+    };
+    published.clear();
+    check(!saveNative(backing, {}, options) && batch.files.empty() && published.empty(),
+          "Reviewing an unrecognized water tile staged content");
+
+    auto const texture_cells = mcnks(backing.part(tex_part).bytes);
+    auto const layered = std::find_if(texture_cells.begin(), texture_cells.end(), [](auto const& cell)
+    {
+      auto const textures = Terrain::readTextures(Terrain::parse(cell));
+      return textures.layers.size() > 1 && (textures.layers[1].flags & FLAG_USE_ALPHA);
+    });
+    check(layered != texture_cells.end(), "No editable native alpha layer in the wet fixture");
+    auto const cell = static_cast<std::size_t>(layered - texture_cells.begin());
+    options.chunks[cell] = editMask(Edit::Texture, Edit::GroundEffectMapping);
+    auto const paint = canonicalEdit(backing, cell, true, false, false);
+    check(!saveNative(backing, paint, options) && published.empty() && batch.files.size() == 2
+       && batch.files[0].first == backing.source.paths[part_index(root_part)]
+       && batch.files[1].first == backing.source.paths[part_index(tex_part)],
+          "A texture-only edit did not stage only ROOT and TEX0 on an unrecognized water tile");
+    auto const updated_tables = Terrain::parse(batch.files[0].second);
+    auto const* updated_liquid = Terrain::find(updated_tables, Terrain::tag("MH2O"));
+    check(updated_liquid && std::ranges::equal(updated_liquid->wire, liquid->wire),
+          "A texture-only edit changed the unrecognized liquid bytes");
+
+    auto const [dry_x, dry_y] = fixture.dry_cell;
+    auto const height_cell = (dry_y / 8) * 16 + dry_x / 8;
+    options.chunks = {};
+    options.chunks[height_cell] = editMask(Edit::Height);
+    auto const height = canonicalEdit(backing, height_cell, false, false, true, 17 * (dry_y % 8) + 9 + dry_x % 8, 1.f);
+    auto const preserved = batch.files;
+    expectFailure(backing, height, options, "Unverified Forever MH2O LiquidObject layout");
+    check(batch.files == preserved, "An unverified terrain edit disturbed earlier validated texture output");
+  }
+
+  void checkWetTileSave(std::filesystem::path const& directory, std::string_view row)
   {
     constexpr auto root_part = ShadowlandsADTPart::Root;
     constexpr auto lod_part = ShadowlandsADTPart::Lod;
-    auto const backing = nativeFixture(fixture, "azeroth_31_27.adt");
+    auto const& fixture = Noggit::Tests::wetTileFixture(row);
+    auto const backing = nativeFixture(directory, fixture.rootName());
     auto const& original_root = backing.part(root_part).bytes;
     auto const& original_lod = backing.part(lod_part).bytes;
-    check(original_root.size() == 471354 && original_lod.size() == 389272,
+    check(original_root.size() == fixture.root_size && original_lod.size() == fixture.lod_size,
           "Wet fixture differs from stock Forever 71037 sizes");
     auto const root_tables = Terrain::parse(original_root);
     auto const lod_tables = Terrain::parse(original_lod);
@@ -384,7 +444,8 @@ namespace
           "Reviewing a wet tile staged content");
 
     // A dry cell far from the water on this exact wet tile supports native height-only output.
-    auto const dry_edit = canonicalCenter(options, 28, 67, 1.f);
+    auto const [dry_x, dry_y] = fixture.dry_cell;
+    auto const dry_edit = canonicalCenter(options, dry_x, dry_y, 1.f);
     check(saveNative(backing, dry_edit, options) && published.empty() && horizon_calls == 1,
           "Dry edit failed or published part of the wet tile before validation");
     auto const expected_root_path = backing.source.paths[part_index(root_part)];
@@ -395,10 +456,10 @@ namespace
           "Dry edit staged files beyond ROOT, terrain LOD, and the controlled horizon");
 
     auto expected_root = original_root;
-    auto const dry_root = Terrain::parse(root_cells.at((67 / 8) * 16 + 28 / 8).subspan(sizeof(MapChunkHeader)));
+    auto const dry_root = Terrain::parse(root_cells.at((dry_y / 8) * 16 + dry_x / 8).subspan(sizeof(MapChunkHeader)));
     auto const* heights = Terrain::find(dry_root, Terrain::tag("MCVT"));
     check(heights && heights->body.size() == 580, "Dry fixture cell lacks an authored height grid");
-    auto const sample = heights->body.data() + (17 * (67 % 8) + 9 + 28 % 8) * sizeof(float);
+    auto const sample = heights->body.data() + (17 * (dry_y % 8) + 9 + dry_x % 8) * sizeof(float);
     float raised;
     std::memcpy(&raised, sample, sizeof(raised));
     raised += 1.f;
@@ -409,10 +470,12 @@ namespace
           "Dry edit changed native wet LOD data or failed to update terrain LOD");
 
     auto const after_dry = batch.files;
-    auto const shore_edit = canonicalCenter(options, 109, 26, 2.f);
-    expectFailure(backing, shore_edit, options, "Terrain edit intersects native liquid coverage or its shoreline buffer");
+    auto const [wet_x, wet_y] = fixture.water_cell;
+    auto const wet_edit = canonicalCenter(options, wet_x, wet_y, fixture.water_edit);
+    expectFailure(backing, wet_edit, options, "Terrain edit intersects native liquid coverage or its shoreline buffer");
     check(published.empty() && batch.files == after_dry && horizon_calls == 1,
-          "An unsupported shoreline edit touched earlier staged files or the horizon");
+          "An unsupported liquid edit touched earlier staged files or the horizon");
+    checkUnrelatedLiquidSave(backing, fixture);
   }
 }
 
@@ -420,13 +483,14 @@ int verifyNativeSave(int count, char** args)
 {
   try
   {
-    if (count == 3 && std::string_view{args[1]} == "--forever-wet")
+    if ((count == 3 || count == 4) && std::string_view{args[1]} == "--forever-wet")
     {
-      checkWetTileSave(args[2]);
-      std::cout << "Forever wet tile save integration passed on exact 71037 assets\n";
+      auto const row = count == 4 ? std::string_view{args[3]} : std::string_view{"27"};
+      checkWetTileSave(args[2], row);
+      std::cout << "Forever wet tile save integration passed on exact 71037 assets for Azeroth 31," << row << '\n';
       return 0;
     }
-    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or forever_save --forever-wet directory");
+    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or forever_save --forever-wet directory [26|27|30]");
     checkNativeSave(nativeFixture({}), false);
     if (count == 2)
       checkNativeSave(nativeFixture(args[1]), true);

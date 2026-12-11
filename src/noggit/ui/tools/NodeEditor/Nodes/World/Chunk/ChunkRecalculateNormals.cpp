@@ -32,7 +32,7 @@ void ChunkRecalculateNormalsNode::compute()
 
   MapChunk* chunk = defaultPortData<ChunkData>(PortType::In, 1)->value();
 
-  world->recalc_norms(chunk);
+  world->recalc_norms(chunk, true);
 
   _out_ports[0].out_value = std::make_shared<LogicData>(true);
   _node->onDataUpdated(0);

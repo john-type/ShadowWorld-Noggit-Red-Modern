@@ -25,6 +25,7 @@ ChunkClipboard::ChunkClipboard(World* world, QObject* parent)
 
 void ChunkClipboard::selectRange(glm::vec3 const& cursor_pos, float radius, ChunkSelectionMode mode)
 {
+  // Selection changes the clipboard only. Report no terrain edit to the range visitor.
   switch (mode)
   {
     case ChunkSelectionMode::SELECT:
@@ -33,7 +34,7 @@ void ChunkClipboard::selectRange(glm::vec3 const& cursor_pos, float radius, Chun
       {
         _selected_chunks.emplace(SelectedChunkIndex{TileIndex{glm::vec3{chunk->xbase, 0.f, chunk->zbase}},
                                                     static_cast<unsigned>(chunk->px), static_cast<unsigned>(chunk->py)});
-        return true;
+        return false;
       }
       );
       break;
@@ -44,7 +45,7 @@ void ChunkClipboard::selectRange(glm::vec3 const& cursor_pos, float radius, Chun
       {
         _selected_chunks.erase(SelectedChunkIndex{TileIndex{glm::vec3{chunk->xbase, 0.f, chunk->zbase}},
                                                     static_cast<unsigned>(chunk->px), static_cast<unsigned>(chunk->py)});
-        return true;
+        return false;
       });
       break;
     }
@@ -61,22 +62,20 @@ void ChunkClipboard::selectChunk(glm::vec3 const& pos, ChunkSelectionMode mode)
   {
     case ChunkSelectionMode::SELECT:
     {
-      _world->for_chunk_at(pos, [this](MapChunk* chunk) -> bool
+      if (auto* chunk = _world->getChunkAt(pos))
       {
         _selected_chunks.emplace(SelectedChunkIndex{TileIndex{glm::vec3{chunk->xbase, 0.f, chunk->zbase}},
                                                     static_cast<unsigned>(chunk->px), static_cast<unsigned>(chunk->py)});
-        return true;
-      });
+      }
       break;
     }
     case ChunkSelectionMode::DESELECT:
     {
-      _world->for_chunk_at(pos, [this](MapChunk* chunk) -> bool
+      if (auto* chunk = _world->getChunkAt(pos))
       {
         _selected_chunks.erase(SelectedChunkIndex{TileIndex{glm::vec3{chunk->xbase, 0.f, chunk->zbase}},
                                                     static_cast<unsigned>(chunk->px), static_cast<unsigned>(chunk->py)});
-        return true;
-      });
+      }
       break;
     }
     default:

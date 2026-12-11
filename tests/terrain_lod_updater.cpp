@@ -1,6 +1,7 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
 #include <noggit/formats/adt/ForeverLiquidFootprint.hpp>
+#include "ForeverWetFixtures.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -595,23 +596,36 @@ namespace
             "A second dry edit changed asset bytes that the first edit preserved.");
   }
 
-  // This fixture contains only object-6017 water, with one 8x8 instance per
-  // occupied MCNK. Inspect the actual authored bits independently of the
-  // exporter's liquid footprint calculations.
-  std::optional<float> fixtureWaterHeight(Bytes const& root_bytes, unsigned x, unsigned y)
+  struct FixtureWater
+  {
+    unsigned type;
+    unsigned object;
+    float base_height;
+  };
+
+  // Read the authored coverage of a selected stock test cell independently
+  // of the exporter's footprints and shoreline buffer.
+  std::optional<FixtureWater> fixtureWater(Bytes const& root_bytes, unsigned x, unsigned y)
   {
     auto const mh2o = body_offset(root_bytes, "MH2O");
     auto const entry = mh2o + ((y / 8) * 16 + (x / 8)) * 12;
     auto const layers = get(root_bytes, entry + 4);
     if (!layers) return std::nullopt;
-    require(layers == 1, "Unexpected overlapping wet fixture layers.");
-    auto const instance = mh2o + get(root_bytes, entry);
-    require(get(root_bytes, instance) == (6017u << 16 | 1240u), "Wet fixture liquid identity differs.");
-    auto const mask = get(root_bytes, instance + 16);
+    auto const instances = mh2o + get(root_bytes, entry);
     auto const bit = (y % 8) * 8 + (x % 8);
-    if (mask && !(root_bytes.at(mh2o + mask + bit / 8) & (1u << (bit % 8))))
-      return std::nullopt;
-    return fixtureFloat(root_bytes, instance + 4);
+    std::optional<FixtureWater> result;
+    for (unsigned layer = 0; layer < layers; ++layer)
+    {
+      auto const instance = instances + 24 * layer;
+      require(get(root_bytes, instance + 12) == 0x08080000, "Wet fixture liquid rectangle differs.");
+      auto const mask = get(root_bytes, instance + 16);
+      if (mask && !(root_bytes.at(mh2o + mask + bit / 8) & (1u << (bit % 8))))
+        continue;
+      require(!result, "Unexpected overlapping water at the selected wet fixture cell.");
+      auto const identity = get(root_bytes, instance);
+      result = FixtureWater{identity & 0xFFFFu, identity >> 16, fixtureFloat(root_bytes, instance + 4)};
+    }
+    return result;
   }
 
   float fixtureTerrainHeight(Bytes const& root_bytes, unsigned x, unsigned y)
@@ -695,35 +709,45 @@ namespace
                            "Terrain LOD changes would reach native liquid coverage or its shoreline buffer.");
   }
 
-  void native_wet_fixture(std::filesystem::path const& directory)
+  void native_wet_fixture(std::filesystem::path const& directory, std::string_view row)
   {
-    // Forever 1.60.1.71037 Azeroth 31,27: ROOT FDID 777722, LOD FDID 1286929.
-    auto const native_root = read(directory / "azeroth_31_27.adt");
-    auto const native_lod = read(directory / "azeroth_31_27_lod.adt");
-    require(native_root.size() == 471354 && native_lod.size() == 389272,
+    auto const& fixture = Noggit::Tests::wetTileFixture(row);
+    auto const native_root = read(directory / fixture.rootName());
+    auto const native_lod = read(directory / fixture.lodName());
+    require(native_root.size() == fixture.root_size && native_lod.size() == fixture.lod_size,
             "Wet fixture sizes differ from stock Forever 1.60.1.71037.");
-    require(get(native_root, body_offset(native_root, "MH2O") - 4) == 16582
-         && get(native_lod, body_offset(native_lod, "MLLD") - 4) == 2524,
-            "Wet fixture is missing its native liquid depth data.");
-    static_cast<void>(body_offset(native_lod, "MALP"));
-    static_cast<void>(body_offset(native_lod, "MASD"));
+    require(get(native_root, body_offset(native_root, "MH2O") - 4) == fixture.mh2o_size
+         && get(native_lod, body_offset(native_lod, "MLLD") - 4) == fixture.mlld_size
+         && get(native_lod, body_offset(native_lod, "MALP") - 4) == fixture.malp_size
+         && get(native_lod, body_offset(native_lod, "MASD") - 4) == 139392,
+            "Wet fixture is missing its native liquid data.");
     require(Noggit::Formats::ADT::ForeverLiquid::hasApronRisk(native_lod),
-            "The authentic 31,27 lake LOD must guard edits along a neighboring tile's shared border.");
+            "The native wet LOD must guard edits along a neighboring tile's shared border.");
     require(TerrainLodUpdater::update(native_root, native_lod, native_root, nullptr, false, true) == native_lod,
             "No-edit wet-tile save changed native LOD bytes.");
-    require(!fixtureWaterHeight(native_root, 28, 67) && !fixtureWaterHeight(native_root, 29, 67),
+    auto const [dry_x, dry_y] = fixture.dry_cell;
+    require(!fixtureWater(native_root, dry_x, dry_y) && !fixtureWater(native_root, dry_x + 1, dry_y),
             "The dry fixture cells contain authored water.");
-    checkWetFixtureDryEdit(native_root, native_lod, 28, 67);
+    checkWetFixtureDryEdit(native_root, native_lod, dry_x, dry_y);
 
-    auto const shore = fixtureWaterHeight(native_root, 109, 26);
-    auto const underwater = fixtureWaterHeight(native_root, 117, 44);
-    auto const shore_height = fixtureTerrainHeight(native_root, 109, 26);
+    auto const [wet_x, wet_y] = fixture.water_cell;
+    auto const wet = fixtureWater(native_root, wet_x, wet_y);
+    auto const bed = fixtureTerrainHeight(native_root, wet_x, wet_y);
+    require(wet && wet->type == fixture.water_type && wet->object == fixture.water_object && bed < wet->base_height,
+            "The expected stock liquid layer no longer covers the tested water cell.");
+    checkWetFixtureRefusal(native_root, native_lod, wet_x, wet_y, fixture.water_edit);
+    if (fixture.row != "27")
+    {
+      require(bed + fixture.water_edit < wet->base_height, "The regional edit should remain submerged.");
+      return;
+    }
+
+    auto const underwater = fixtureWater(native_root, 117, 44);
     auto const underwater_height = fixtureTerrainHeight(native_root, 117, 44);
-    require(shore && underwater && !fixtureWaterHeight(native_root, 108, 26)
-         && shore_height < *shore && shore_height + 2.f > *shore
-         && underwater_height + 1.f < *underwater,
+    require(underwater && !fixtureWater(native_root, 108, 26)
+         && bed + fixture.water_edit > wet->base_height
+         && underwater_height + 1.f < underwater->base_height,
             "Fixture edits no longer represent an exposed shoreline and submerged terrain.");
-    checkWetFixtureRefusal(native_root, native_lod, 109, 26, 2.f); // Raises the shoreline through its liquid surface.
     checkWetFixtureRefusal(native_root, native_lod, 117, 44, 1.f); // Raises the bed without exposing the surface.
     checkWetFixtureRefusal(native_root, native_lod, 108, 26, 1.f); // Dry mask bit, immediately beside authored water.
     checkWetFixtureRefusal(native_root, native_lod, 1, 67, 1.f, "Terrain edit reaches the shared border of a native liquid tile");
@@ -1109,10 +1133,11 @@ int main(int argc, char** argv)
 {
   try
   {
-    if (argc == 3 && std::string_view{argv[1]} == "--forever-wet")
+    if ((argc == 3 || argc == 4) && std::string_view{argv[1]} == "--forever-wet")
     {
-      native_wet_fixture(argv[2]);
-      std::cout << "PASS: stock Forever 71037 Azeroth 31,27 wet-tile terrain preservation.\n";
+      auto const row = argc == 4 ? std::string_view{argv[3]} : std::string_view{"27"};
+      native_wet_fixture(argv[2], row);
+      std::cout << "PASS: stock Forever 71037 Azeroth 31," << row << " wet-tile terrain preservation.\n";
       return 0;
     }
     reference_tests();

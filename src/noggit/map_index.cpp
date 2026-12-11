@@ -52,14 +52,16 @@ namespace
       == BlizzardArchive::ClientVersion::FOREVER;
   }
 
-  bool canSaveForeverCoverage(World* world)
-  {
-    if (!isForeverClient()) return true;
-    auto const& error = world->nativeObjectCoverageError();
-    if (error.empty()) return true;
-    LogError << "[Forever ADT] Save blocked by unresolved object coverage: " << error << std::endl;
-    return false;
-  }
+}
+
+bool MapIndex::canSaveForeverCoverage(World* world)
+{
+  if (!isForeverClient()) return true;
+  auto const& error = world->nativeObjectCoverageError();
+  if (error.empty()) return true;
+  _last_save_failure = "Save blocked by unresolved object coverage. " + error;
+  LogError << "[Forever ADT] " << _last_save_failure << std::endl;
+  return false;
 }
 
 MapIndex::TileRange<false> MapIndex::loaded_tiles()
@@ -333,6 +335,7 @@ void MapIndex::ensureModernWdtInProject()
 
 bool MapIndex::saveall (World* world, derived_save_policy derived)
 {
+  _last_save_failure.clear();
   world->wait_for_all_tile_updates();
   if (!canSaveForeverCoverage(world)) return false;
 
@@ -340,7 +343,7 @@ bool MapIndex::saveall (World* world, derived_save_policy derived)
   if (changed)
     save();
 
-  if (isForeverClient()) return saveForeverLoadedTiles(world, derived, false);
+  if (isForeverClient()) return saveForeverLoadedTiles(world, derived);
 
   saveMaxUID();
 
@@ -354,6 +357,7 @@ bool MapIndex::saveall (World* world, derived_save_policy derived)
     }
     else
     {
+      if (_last_save_failure.empty()) _last_save_failure = tile->lastSaveFailure();
       tile->changed = true;
       success = false;
     }
@@ -361,25 +365,42 @@ bool MapIndex::saveall (World* world, derived_save_policy derived)
   return success;
 }
 
-bool MapIndex::saveForeverLoadedTiles(World* world, derived_save_policy derived, bool changedOnly)
+bool MapIndex::saveForeverLoadedTiles(World* world, derived_save_policy derived)
 {
   using namespace Noggit::Formats::ADT;
   ForeverSaveBatch batch;
   std::vector<MapTile*> processed;
   for (auto* tile : loaded_tiles())
   {
-    if (changedOnly && !tile->changed.load()) continue;
-    if (!tile->saveTile(world, derived, &batch)) return false;
+    // Untouched native tiles already have a complete file in the project or
+    // client archive. Both save modes only stage tiles with pending edits.
+    if (!tile->hasPendingForeverEdits())
+    {
+      if (tile->changed.exchange(false) && !tile->loading_failed())
+        tile->completeForeverSave();
+      continue;
+    }
+    if (!tile->saveTile(world, derived, &batch))
+    {
+      _last_save_failure = tile->lastSaveFailure();
+      return false;
+    }
     processed.push_back(tile);
   }
+  if (!canSaveForeverCoverage(world)) return false;
+  for (auto* tile : processed)
+    if (!tile->validateForeverObjectEdits(world))
+    {
+      _last_save_failure = tile->lastSaveFailure();
+      return false;
+    }
   if (!batch.files.empty())
     ShadowlandsADTCodec::commitForeverSaveBatch(batch);
   for (auto* tile : processed)
   {
-    bool const edited = tile->changed.load();
     tile->completeForeverSave();
     tile->changed = false;
-    if (edited) world->horizon.update_horizon_tile(tile);
+    world->horizon.update_horizon_tile(tile);
   }
   saveMaxUID();
   return true;
@@ -568,7 +589,7 @@ void MapIndex::setChanged(const TileIndex& tile)
 
 void MapIndex::setChanged(MapTile* tile)
 {
-  setChanged(tile->index);
+  if (tile) tile->changed = true;
 }
 
 void MapIndex::unsetChanged(const TileIndex& tile)
@@ -582,7 +603,9 @@ void MapIndex::unsetChanged(const TileIndex& tile)
 
 bool MapIndex::has_unsaved_changes(const TileIndex& tile) const
 {
-  return (tileLoaded(tile) ? getTile(tile)->changed.load() : false);
+  if (!tileLoaded(tile)) return false;
+  auto const* current = getTile(tile);
+  return isForeverClient() ? current->hasPendingForeverEdits() : current->changed.load();
 }
 
 void MapIndex::setFlag(bool to, glm::vec3 const& pos, uint32_t flag)
@@ -661,7 +684,7 @@ void MapIndex::unloadTiles(const TileIndex& tile)
       if (tile.dist(adt->index) > _unload_dist)
       {
         //Only unload adts not marked to save
-        if (!adt->changed.load())
+        if (!has_unsaved_changes(adt->index))
         {
           unloadTile(adt->index);
         }
@@ -703,21 +726,28 @@ bool MapIndex::isTileExternal(const TileIndex& tile) const
 
 bool MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded, derived_save_policy derived)
 {
+  _last_save_failure.clear();
   world->wait_for_all_tile_updates();
   if (!canSaveForeverCoverage(world)) return false;
   if (!tile.is_valid() || !mTiles[tile.z][tile.x].tile)
+  {
+    _last_save_failure = tile.is_valid()
+      ? basename + " tile " + std::to_string(tile.x) + "," + std::to_string(tile.z) + ". The tile is unavailable."
+      : "The current view is outside the map's tile grid.";
     return false;
+  }
   if (isForeverClient() && !save_unloaded)
   {
     auto const* current = mTiles[tile.z][tile.x].tile.get();
     auto const& current_edits = current->foreverObjectEdits();
     if (!current_edits.empty())
       for (auto const* other : loaded_tiles())
-        if (other != current && other->changed.load()
+        if (other != current && other->hasPendingForeverEdits()
             && std::any_of(current_edits.begin(), current_edits.end(), [&](auto uid) {
                  return other->foreverObjectEdits().count(uid) != 0;
                }))
-          throw std::runtime_error("This object edit affects multiple Forever tiles. Use Save Changed or Save All.");
+          throw std::runtime_error(basename + " tile " + std::to_string(tile.x) + "," + std::to_string(tile.z)
+            + ". This object edit affects multiple Forever tiles. Use Save Changed or Save All.");
   }
   ensureModernWdtInProject();
   if (changed)
@@ -726,16 +756,26 @@ bool MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded,
 	// save given tile
 	if (save_unloaded && !isForeverClient())
   {
-    mTiles[tile.z][tile.x].tile->initEmptyChunks();
-    return mTiles[tile.z][tile.x].tile->saveTile(world, derived);
+    auto* current = mTiles[tile.z][tile.x].tile.get();
+    current->initEmptyChunks();
+    if (current->saveTile(world, derived)) return true;
+    _last_save_failure = current->lastSaveFailure();
+    return false;
   }
 
 	if (tileLoaded(tile))
 	{
     saveMaxUID();
     auto* current = mTiles[tile.z][tile.x].tile.get();
+    if (isForeverClient() && !current->hasPendingForeverEdits())
+    {
+      if (current->changed.exchange(false) && !current->loading_failed())
+        current->completeForeverSave();
+      return true;
+    }
     if (!current->saveTile(world, derived))
     {
+      _last_save_failure = current->lastSaveFailure();
       current->changed = true;
       return false;
     }
@@ -743,11 +783,14 @@ bool MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded,
     current->changed = false;
     return true;
 	}
+  _last_save_failure = basename + " tile " + std::to_string(tile.x) + "," + std::to_string(tile.z)
+    + ". The tile has not finished loading.";
   return false;
 }
 
 bool MapIndex::saveChanged (World* world, bool save_unloaded, derived_save_policy derived)
 {
+  _last_save_failure.clear();
   world->wait_for_all_tile_updates();
   if (!canSaveForeverCoverage(world)) return false;
 
@@ -755,10 +798,11 @@ bool MapIndex::saveChanged (World* world, bool save_unloaded, derived_save_polic
 
   std::size_t loaded_tile_count = 0;
   std::size_t changed_tile_count = 0;
+  bool const is_forever = isForeverClient();
   for (MapTile* tile : loaded_tiles())
   {
     ++loaded_tile_count;
-    if (tile->changed.load())
+    if (is_forever ? tile->hasPendingForeverEdits() : tile->changed.load())
     {
       ++changed_tile_count;
     }
@@ -772,7 +816,7 @@ bool MapIndex::saveChanged (World* world, bool save_unloaded, derived_save_polic
     save();
   }
 
-  if (isForeverClient()) return saveForeverLoadedTiles(world, derived, true);
+  if (is_forever) return saveForeverLoadedTiles(world, derived);
 
   bool success = true;
   if (!save_unloaded)
@@ -801,7 +845,10 @@ bool MapIndex::saveChanged (World* world, bool save_unloaded, derived_save_polic
             mTiles[i][j].tile->changed = false;
           }
           else
+          {
+            if (_last_save_failure.empty()) _last_save_failure = mTiles[i][j].tile->lastSaveFailure();
             success = false;
+          }
         }
         else
         {
@@ -824,7 +871,10 @@ bool MapIndex::saveChanged (World* world, bool save_unloaded, derived_save_polic
         tile->changed = false;
       }
       else
+      {
+        if (_last_save_failure.empty()) _last_save_failure = tile->lastSaveFailure();
         success = false;
+      }
     }
   }
   return success;

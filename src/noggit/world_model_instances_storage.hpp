@@ -8,6 +8,7 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct TileIndex;
@@ -30,9 +31,11 @@ namespace Noggit
     world_model_instances_storage& operator= (world_model_instances_storage&&) = delete;
 
     // perform uid duplicate check, return the uid of the stored instance
-    std::uint32_t add_model_instance(ModelInstance instance, bool from_reloading, bool action);
+    std::uint32_t add_model_instance(ModelInstance instance, bool from_reloading, bool action,
+                                     bool native_attachment = false);
     // perform uid duplicate check, return the uid of the stored instance
-    std::uint32_t add_wmo_instance(WMOInstance instance, bool from_reloading, bool action);
+    std::uint32_t add_wmo_instance(WMOInstance instance, bool from_reloading, bool action,
+                                   bool native_attachment = false);
 
     std::optional<ModelInstance*> get_model_instance(std::uint32_t uid);
     std::optional<WMOInstance*> get_wmo_instance(std::uint32_t uid);
@@ -48,6 +51,7 @@ namespace Noggit
     void clear_duplicates(bool action);
 
     bool uid_duplicates_found() const;
+    bool has_unverified_native_placement(std::uint32_t uid) const;
 
     void upload();
     void unload();
@@ -103,8 +107,9 @@ namespace Noggit
 
   private:
     World* _world;
-    std::mutex _mutex;
+    mutable std::mutex _mutex;
     std::atomic<bool> _uid_duplicates_found = {false};
+    std::unordered_set<std::uint32_t> _unverified_native_placements;
 
     m2_instance_umap _m2s;
     wmo_instance_umap _wmos;

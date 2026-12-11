@@ -69,7 +69,6 @@ void Noggit::Action::undo(bool redo)
     for (auto& pair : redo ? _chunk_terrain_post : _chunk_terrain_pre)
     {
       _map_view->getWorld()->recalc_norms(pair.first);
-      pair.first->registerChunkUpdate(ChunkUpdateFlags::NORMALS);
     }
     _map_view->getWorld()->updateVertexCenter();
   }

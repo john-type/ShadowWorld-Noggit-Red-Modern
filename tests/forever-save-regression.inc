@@ -525,14 +525,14 @@ namespace
     return result;
   }
 
-  void checkBrushBatch(ShadowlandsADTBackingStore const& backing, HeightBrush dry, HeightBrush wet,
-                      std::optional<HeightBrush> flooded = {}, std::optional<HeightBrush> coarse = {})
+  void checkHeightBatch(ShadowlandsADTBackingStore const& backing, HeightFixtureEdit const& valid,
+                        HeightBrush wet, std::optional<HeightBrush> flooded = {},
+                        std::optional<HeightBrush> coarse = {}, std::optional<HeightBrush> second_stroke = {})
   {
     constexpr auto root_part = ShadowlandsADTPart::Root;
     constexpr auto lod_part = ShadowlandsADTPart::Lod;
     auto const& original_root = backing.part(root_part).bytes;
     auto const& original_lod = backing.part(lod_part).bytes;
-    auto const valid = canonicalBrushEdit(original_root, dry);
     ForeverSaveBatch batch;
     batch.files = {{"already-staged.adt", {7, 42}}};
     auto const earlier_tile = batch.files.front();
@@ -603,9 +603,9 @@ namespace
           && published.empty() && horizon_calls == 2,
           "Reopening the saved split files did not make a repeated stroke save a no-op");
 
-    dry.delta *= 0.5f;
+    if (!second_stroke) return;
     auto const& reopened_root = reopened.part(root_part).bytes;
-    auto const followup = canonicalBrushEdit(reopened_root, dry);
+    auto const followup = canonicalBrushEdit(reopened_root, *second_stroke);
     followup.applyTo(options);
     options.prepare_horizon = [&](auto const& old, auto const& updated, bool heights, bool holes)
       -> ForeverSaveOptions::HorizonFiles
@@ -620,6 +620,34 @@ namespace
           && published.empty(),
           "A second edit after reopening failed or disturbed the native liquid");
     checkSavedHeights(reopened_root, repeated.files[1].second, followup.heights);
+  }
+
+  void checkBrushBatch(ShadowlandsADTBackingStore const& backing, HeightBrush dry, HeightBrush wet,
+                       std::optional<HeightBrush> flooded = {}, std::optional<HeightBrush> coarse = {})
+  {
+    auto const edit = canonicalBrushEdit(backing.part(ShadowlandsADTPart::Root).bytes, dry);
+    dry.delta *= 0.5f;
+    checkHeightBatch(backing, edit, wet, flooded, coarse, dry);
+  }
+
+  void checkWindowsStrokeSave(std::filesystem::path const& directory, std::filesystem::path const& snapshot_path)
+  {
+    auto const backing = nativeFixture(directory, "azeroth_32_26.adt");
+    auto const& original_root = backing.part(ShadowlandsADTPart::Root).bytes;
+    auto const& original_lod = backing.part(ShadowlandsADTPart::Lod).bytes;
+    std::ifstream snapshot(snapshot_path);
+    check(snapshot.is_open(), "Could not open the Windows stroke fixture");
+    auto const captured_root = ForeverTerrainDiagnostic::replay(original_root, original_lod, snapshot);
+
+    std::vector<HeightSamples> captured_cells;
+    for (auto const cell : mcnks(captured_root))
+      captured_cells.push_back(heightSamples(cell));
+    auto const edit = canonicalHeightEdit(original_root, [&](unsigned chunk, unsigned vertex, float, float, float) {
+      return captured_cells[chunk].absolute(vertex);
+    });
+    check(edit.changed_samples == 276, "The captured Windows stroke must contain 276 authored height changes");
+    checkHeightBatch(backing, edit, {17.5f, 33.5f, 0.75f, 0.5f},
+                     HeightBrush{17.5f, 34.5f, 0.8f, -8.f}, HeightBrush{31.5f, 65.5f, 2.5f, 20.f});
   }
 
   void checkUnrelatedLiquidSave(ShadowlandsADTBackingStore backing, Noggit::Tests::WetTileFixture const& fixture)
@@ -766,7 +794,7 @@ namespace
       // The wide rise is above the ocean fringe, while the inland dab at
       // (31.5,65.5) moves a coarse face that actually reaches protected water.
       checkBrushBatch(backing, {22.5f, 46.5f, 5.f, 10.f}, {17.5f, 33.5f, 0.75f, 0.5f},
-                      HeightBrush{17.5f, 34.5f, 0.8f, -8.f}, HeightBrush{31.5f, 65.5f, 2.5f, 1.f});
+                      HeightBrush{17.5f, 34.5f, 0.8f, -8.f}, HeightBrush{31.5f, 65.5f, 2.5f, 20.f});
       checkBrushBatch(backing, {17.5f, 35.5f, 1.25f, 0.75f}, {17.5f, 33.5f, 0.75f, 0.5f});
       // This stroke changes vertex zero and its three seam copies. Verified
       // protected cells share the target MCNK without intersecting the stroke.
@@ -786,14 +814,22 @@ int verifyNativeSave(int count, char** args)
 {
   try
   {
-    if ((count == 3 || count == 4) && std::string_view{args[1]} == "--forever-wet")
+    if ((count >= 3 && count <= 5) && std::string_view{args[1]} == "--forever-wet")
     {
-      auto const& fixture = Noggit::Tests::wetTileFixture(count == 4 ? args[3] : "31_27");
+      auto const& fixture = Noggit::Tests::wetTileFixture(count >= 4 ? args[3] : "31_27");
+      if (count == 5)
+      {
+        check(fixture.tile == "32_26", "The captured Windows stroke requires the Azeroth 32,26 baseline");
+        checkWindowsStrokeSave(args[2], args[4]);
+        std::cout << "Captured Windows stroke passed Forever split-save integration on exact 71037 assets\n";
+        return 0;
+      }
       checkWetTileSave(args[2], fixture);
       std::cout << "Forever wet tile save integration passed on exact 71037 assets for Azeroth " << fixture.displayName() << '\n';
       return 0;
     }
-    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or forever_save --forever-wet directory [31_26|31_27|31_30|32_26|33_49]");
+    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or "
+                      "forever_save --forever-wet directory [31_26|31_27|31_30|32_26|33_49] [32_26-snapshot]");
     checkNativeSave(nativeFixture({}), false);
     if (count == 2)
       checkNativeSave(nativeFixture(args[1]), true);

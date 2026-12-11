@@ -12,6 +12,7 @@ FIXTURE = ROOT / "tests/forever-save-regression.inc"
 HEAD = r"""
 #include "qt_keywords.hpp"
 #include <noggit/formats/adt/ShadowlandsADTCodec.hpp>
+#include <noggit/formats/adt/ForeverTerrainDiagnostic.hpp>
 #include <noggit/formats/adt/ForeverTerrainLayout.hpp>
 #include <noggit/formats/adt/RetailObjectTables.hpp>
 #include <noggit/formats/adt/RetailRootLayout.hpp>

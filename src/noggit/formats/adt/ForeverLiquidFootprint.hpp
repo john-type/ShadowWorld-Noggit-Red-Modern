@@ -6,9 +6,12 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -21,11 +24,24 @@ namespace Noggit::Formats::ADT::ForeverLiquid
   using Bytes = RetailLiquid::Bytes;
   using LiquidKey = std::pair<unsigned, unsigned>;
 
+  struct CeilingGrid
+  {
+    Footprint cells;
+    std::vector<float> heights;
+
+    void include(unsigned cell, float height)
+    {
+      if (heights.empty()) heights.resize(side * side);
+      heights[cell] = cells.test(cell) ? std::max(heights[cell], height) : height;
+      cells.set(cell);
+    }
+  };
+
   struct TerrainProtection
   {
     Footprint protectedCells;
     Footprint dryOceanCells;
-    Footprint dryOceanLodOnly;
+    CeilingGrid lodClearance;
   };
 
   namespace detail
@@ -44,9 +60,28 @@ namespace Noggit::Formats::ADT::ForeverLiquid
       return found;
     }
 
+    struct SurfaceRange
+    {
+      float minimum = std::numeric_limits<float>::infinity();
+      float maximum = -std::numeric_limits<float>::infinity();
+
+      void include(float height)
+      {
+        minimum = std::min(minimum, height);
+        maximum = std::max(maximum, height);
+      }
+    };
+
+    struct RootLayer
+    {
+      Footprint active;
+      Footprint unknownSurface;
+      std::vector<SurfaceRange> surface;
+    };
+
     struct RootFootprint
     {
-      std::map<LiquidKey, Footprint> layers;
+      std::map<LiquidKey, RootLayer> layers;
       Footprint active;
       Footprint attributes;
       bool flatSeaLevelOcean = true;
@@ -95,9 +130,9 @@ namespace Noggit::Formats::ADT::ForeverLiquid
             if ((data[attributes + bit / 8] | data[attributes + 8 + bit / 8]) & (1u << (bit % 8)))
               result.attributes.set((baseY + bit / 8) * side + baseX + bit % 8);
         }
-        for (unsigned layer = 0; layer < count; ++layer)
+        for (unsigned layerIndex = 0; layerIndex < count; ++layerIndex)
         {
-          auto position = info + layer * 24;
+          auto position = info + layerIndex * 24;
           auto type = word(data, position, 2);
           auto objectOrFormat = word(data, position + 2, 2);
           auto minimum = RetailLiquid::real(data, position + 4);
@@ -126,23 +161,33 @@ namespace Noggit::Formats::ADT::ForeverLiquid
           if (ocean && (minimum != 0.f || maximum != 0.f || !vertices))
             result.flatSeaLevelOcean = false;
           if (mask) checkRange(mask, (width * height + 7) / 8);
+          std::array<float, 81> surface{};
           if (vertices)
           {
             checkRange(vertices, samples * stride[format]);
             if (format != 2)
               for (unsigned sample = 0; sample < samples; ++sample)
               {
-                auto const height = RetailLiquid::real(data, vertices + sample * 4);
+                auto const height = surface[sample] = RetailLiquid::real(data, vertices + sample * 4);
                 if (ocean && height != 0.f) result.flatSeaLevelOcean = false;
               }
           }
-          auto& cells = result.layers[{type, objectOrFormat >= 42 ? objectOrFormat : 0}];
+          auto& layer = result.layers[{type, objectOrFormat >= 42 ? objectOrFormat : 0}];
+          bool const verifiedSurface = objectOrFormat >= 42 && format == 0 && vertices;
+          if (verifiedSurface && layer.surface.empty()) layer.surface.resize(side * side);
           for (unsigned bit = 0; bit < width * height; ++bit)
           {
             if (mask && !(data[mask + bit / 8] & (1u << (bit % 8)))) continue;
             auto cell = (baseY + y + bit / width) * side + baseX + x + bit % width;
-            cells.set(cell);
+            layer.active.set(cell);
             result.active.set(cell);
+            if (verifiedSurface)
+            {
+              auto const topLeft = (bit / width) * (width + 1) + bit % width;
+              for (auto const sample : {topLeft, topLeft + 1, topLeft + width + 1, topLeft + width + 2})
+                layer.surface[cell].include(surface[sample]);
+            }
+            else layer.unknownSurface.set(cell);
           }
         }
       }
@@ -215,6 +260,8 @@ namespace Noggit::Formats::ADT::ForeverLiquid
     {
       Footprint ocean;
       Footprint other;
+      Footprint unverified;
+      CeilingGrid ceilings;
     };
 
     inline PatchFootprint readPatches(Bytes const& raster, Bytes const& patches, RootFootprint const& root)
@@ -240,6 +287,9 @@ namespace Noggit::Formats::ADT::ForeverLiquid
             || !root.layers.contains(key))
           throw std::runtime_error("Unverified Forever MALP bounds or liquid");
         auto& layer = protectedLayers[key];
+        auto const& source = root.layers.at(key);
+        SurfaceRange observed;
+        bool verified = !source.surface.empty();
         bool const ocean = key == nativeOcean && root.flatSeaLevelOcean && minimum == 0.f && maximum == 0.f;
         for (unsigned y = y0; y < y1; ++y)
           for (unsigned x = x0; x < x1; ++x)
@@ -247,12 +297,30 @@ namespace Noggit::Formats::ADT::ForeverLiquid
             auto const cell = y * side + x;
             layer.set(cell);
             (ocean ? result.ocean : result.other).set(cell);
+            if (!source.active.test(cell)) continue;
+            if (source.unknownSurface.test(cell)) verified = false;
+            if (!source.surface.empty())
+            {
+              observed.include(source.surface[cell].minimum);
+              observed.include(source.surface[cell].maximum);
+            }
           }
+        // An observed patch upper bound is only useful when its complete
+        // native height range agrees with the active ROOT cell corners.
+        verified = verified && observed.minimum == minimum && observed.maximum == maximum;
+        if (verified)
+          for (unsigned y = y0 ? y0 - 1 : 0; y < std::min(side, y1 + 1); ++y)
+            for (unsigned x = x0 ? x0 - 1 : 0; x < std::min(side, x1 + 1); ++x)
+              result.ceilings.include(y * side + x, maximum);
+        else
+          for (unsigned y = y0; y < y1; ++y)
+            for (unsigned x = x0; x < x1; ++x)
+              result.unverified.set(y * side + x);
       }
-      for (auto const& [key, active] : root.layers)
+      for (auto const& [key, layer] : root.layers)
       {
         auto found = protectedLayers.find(key);
-        if (active.any() && (found == protectedLayers.end() || (active & ~found->second).any()))
+        if (layer.active.any() && (found == protectedLayers.end() || (layer.active & ~found->second).any()))
           throw std::runtime_error("Forever MALP does not cover its active MH2O liquid");
       }
       return result;
@@ -275,6 +343,30 @@ namespace Noggit::Formats::ADT::ForeverLiquid
         for (unsigned nx = x - 1; nx <= x + 1; ++nx)
           if (!dryOceanSample(raster, nx, ny)) return false;
       return true;
+    }
+
+    inline float rasterSurface(unsigned half)
+    {
+      int const exponent = (half >> 10) & 31;
+      auto const mantissa = half & 1023;
+      auto const value = exponent ? std::ldexp(float(1024 + mantissa), exponent - 25)
+                                  : std::ldexp(float(mantissa), -24);
+      return (half & 0x8000u) ? -value : value;
+    }
+
+    inline std::optional<float> dryPatchCeiling(Bytes const& raster, unsigned x, unsigned y, float ceiling)
+    {
+      // Do not derive dry status from the patch rectangle. All neighboring
+      // MASD samples must agree that this part of the rectangle is dry.
+      for (unsigned ny = y - 1; ny <= y + 1; ++ny)
+        for (unsigned nx = x - 1; nx <= x + 1; ++nx)
+        {
+          auto const p = ((ny + 2) * 132 + nx + 2) * 8;
+          if (RetailLiquid::word(raster, p, 2) <= 0x8000u || RetailLiquid::word(raster, p + 4, 2) != 0)
+            return std::nullopt;
+          ceiling = std::max(ceiling, rasterSurface(RetailLiquid::word(raster, p + 6, 2)));
+        }
+      return ceiling;
     }
 
     inline Footprint includePerimeter(Footprint const& covered)
@@ -324,20 +416,29 @@ namespace Noggit::Formats::ADT::ForeverLiquid
     auto const ocean_domain = detail::includePerimeter(bounds.ocean);
     auto const candidates = ocean_domain & ~detail::includePerimeter(bounds.other) & ~used;
     Footprint dryOcean;
-    Footprint dryLodOnly;
+    CeilingGrid lodClearance;
+    auto const verified = bounds.ceilings.cells & ~detail::includePerimeter(bounds.unverified) & ~shoreline;
     // The shared apron still has the original protection. This tile cannot
     // certify the neighbors' inputs to their raster and distant meshes.
     for (unsigned y = 2; y < side - 2; ++y)
       for (unsigned x = 2; x < side - 2; ++x)
       {
         auto const cell = y * side + x;
-        if (!candidates.test(cell)) continue;
-        if (!shoreline.test(cell) && detail::dryOceanNeighborhood(*raster, x, y))
-          (bounds.ocean.test(cell) ? dryOcean : dryLodOnly).set(cell);
-        else if (bounds.ocean.test(cell) && shoreline.test(cell) && detail::dryOceanSample(*raster, x, y))
-          dryLodOnly.set(cell);
+        if (candidates.test(cell))
+        {
+          if (!shoreline.test(cell) && detail::dryOceanNeighborhood(*raster, x, y))
+          {
+            if (bounds.ocean.test(cell)) dryOcean.set(cell);
+            lodClearance.include(cell, 0.f);
+          }
+          else if (bounds.ocean.test(cell) && shoreline.test(cell) && detail::dryOceanSample(*raster, x, y))
+            lodClearance.include(cell, 0.f);
+        }
+        if (verified.test(cell))
+          if (auto const ceiling = detail::dryPatchCeiling(*raster, x, y, bounds.ceilings.heights[cell]))
+            lodClearance.include(cell, *ceiling);
       }
-    return {detail::includePerimeter(used | bounds.ocean | bounds.other) & ~dryOcean, dryOcean, dryLodOnly};
+    return {detail::includePerimeter(used | bounds.ocean | bounds.other) & ~dryOcean, dryOcean, std::move(lodClearance)};
   }
 
   // A strictly dry companion LOD has the empty water bounds and no liquid

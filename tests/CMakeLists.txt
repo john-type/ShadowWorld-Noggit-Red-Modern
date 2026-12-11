@@ -36,6 +36,13 @@ if(NOGGIT_FOREVER_WET_FIXTURE_DIR)
       endif()
       add_test(NAME "forever_native_wet_terrain_71037${test_suffix}"
         COMMAND terrain_lod_updater --forever-wet "${NOGGIT_FOREVER_WET_FIXTURE_DIR}" "${tile}")
+      if(tile STREQUAL "32_26")
+        add_test(NAME forever_windows_stroke_71037
+          COMMAND terrain_lod_updater --windows-stroke-fixture
+            "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_32_26.adt"
+            "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_32_26_lod.adt"
+            "${CMAKE_CURRENT_LIST_DIR}/fixtures/azeroth-32-26-windows-stroke.txt")
+      endif()
     endif()
   endforeach()
   if(NOT forever_wet_tiles)
@@ -70,6 +77,11 @@ if(Python3_Interpreter_FOUND)
       endif()
       add_test(NAME "forever_native_wet_save_71037${test_suffix}"
         COMMAND forever_native_save --forever-wet "${NOGGIT_FOREVER_WET_FIXTURE_DIR}" "${tile}")
+      if(tile STREQUAL "32_26")
+        add_test(NAME forever_windows_stroke_save_71037
+          COMMAND forever_native_save --forever-wet "${NOGGIT_FOREVER_WET_FIXTURE_DIR}" "${tile}"
+            "${CMAKE_CURRENT_LIST_DIR}/fixtures/azeroth-32-26-windows-stroke.txt")
+      endif()
     else()
       message(STATUS "Full wet export regression also needs azeroth_${tile} TEX0, OBJ0, and OBJ1 assets.")
     endif()

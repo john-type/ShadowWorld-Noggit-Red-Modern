@@ -2524,9 +2524,10 @@ namespace Noggit::Formats::ADT
       {
         if (original_lod.empty() || !options.prepare_horizon)
           throw std::runtime_error("Forever terrain geometry requires native LOD and WDL sources.");
+        std::string lod_diagnostics;
         try
         {
-          lod = TerrainLodUpdater::update(original_root, original_lod, root, nullptr, false, true);
+          lod = TerrainLodUpdater::update(original_root, original_lod, root, &lod_diagnostics, false, true);
         }
         catch (std::runtime_error const&)
         {
@@ -2535,6 +2536,8 @@ namespace Noggit::Formats::ADT
           throw;
         }
         parts = options.prepare_horizon(original_root, root, heights, holes);
+        Log << "[Terrain LOD] Validated " << backing.source.paths[part_index(ShadowlandsADTPart::Root)]
+            << ". " << lod_diagnostics << std::endl;
       }
       auto stage = [&](ShadowlandsADTPart part, Bytes& bytes)
       {

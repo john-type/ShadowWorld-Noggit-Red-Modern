@@ -25,6 +25,7 @@ namespace Noggit::Formats::ADT
     // temporaries coexist during inspection/rebuild on the GUI's 1 MiB stack.
     using Heights = std::vector<std::array<float, 145>>;
     constexpr std::size_t grid_count = 129 * 129 + 128 * 128;
+    constexpr std::array<double, 4> terrain_lod_tolerances{8.0, 4.0, 2.0, 1.0};
     using LiquidFootprint = std::bitset<128 * 128>;
     using Triangle = std::array<std::uint16_t, 3>;
 
@@ -248,9 +249,9 @@ namespace Noggit::Formats::ADT
       return result;
     }
 
-    bool above_native_ocean(float height)
+    bool above_liquid(float height, float ceiling)
     {
-      return height > 0.001f;
+      return double(height) - ceiling > 0.001f;
     }
 
     ForeverLiquid::TerrainProtection verify_liquid_clearance(ForeverLiquid::TerrainProtection const& protection,
@@ -289,8 +290,8 @@ namespace Noggit::Formats::ADT
             // both complete surfaces stay above the flat ocean, the edit
             // cannot introduce a depth sample or move a water intersection.
             if (!std::all_of(offsets.begin(), offsets.end(), [&](int offset) {
-                  return above_native_ocean(before[chunk][vertex + offset])
-                      && above_native_ocean(after[chunk][vertex + offset]);
+                  return above_liquid(before[chunk][vertex + offset], 0.f)
+                      && above_liquid(after[chunk][vertex + offset], 0.f);
                 }))
               throw std::runtime_error("Terrain edit in a dry native ocean patch reaches its liquid plane "
                                        "at cell " + std::to_string(x) + "," + std::to_string(y)
@@ -306,10 +307,11 @@ namespace Noggit::Formats::ADT
             int gx = x, gy = y;
             if (layout & 1) { gx = 127 - gx; gy = 127 - gy; }
             if (layout & 2) std::swap(gx, gy);
-            // Where the dry shore or patch fringe still pins the fine mesh,
-            // both coarse surfaces must stay above the ocean in the dry cell.
-            bool const hard = covered && !protection.dryOceanLodOnly.test(cell);
-            (hard ? lod.protectedCells : lod.dryOceanCells).set(gy * 128 + gx);
+            auto const lod_cell = gy * 128 + gx;
+            if (protection.lodClearance.cells.test(cell))
+              lod.lodClearance.include(lod_cell, protection.lodClearance.heights[cell]);
+            else if (covered)
+              lod.protectedCells.set(lod_cell);
           }
         }
       return lod;
@@ -403,13 +405,69 @@ namespace Noggit::Formats::ADT
       return total == 0.0;
     }
 
+    bool above_liquid_contact(ProjectedTriangle const& points, std::array<float, 3> const& heights,
+                              int x, int y, float ceiling)
+    {
+      if (std::all_of(heights.begin(), heights.end(), [&](float height) { return above_liquid(height, ceiling); }))
+        return true;
+      auto const& [a,b,c] = points;
+      int const area = cross(a,b,c);
+      if (!area) return false;
+      // The minimum of the affine terrain in a clipped square is attained
+      // at a triangle vertex, a square corner, or an edge intersection.
+      // The integer weights need no coordinate rounding. Each binary32
+      // height multiplied by a grid weight is exact in binary64. Round the
+      // sum outwards so an uncertain comparison cannot authorize a save.
+      auto above = [&](std::array<int, 3> const& weights, int denominator) {
+        auto const negative = -std::numeric_limits<double>::infinity();
+        double lower = 0;
+        for (unsigned i = 0; i < heights.size(); ++i)
+          lower = std::nextafter(lower + double(heights[i]) * weights[i], negative);
+        lower = std::nextafter(lower - double(ceiling) * denominator, negative);
+        return lower > double(0.001f) * denominator;
+      };
+      int const left = 2*x, top = 2*y;
+      for (unsigned i = 0; i < points.size(); ++i)
+        if (points[i].x >= left && points[i].x <= left + 2 && points[i].y >= top && points[i].y <= top + 2
+            && !above_liquid(heights[i], ceiling)) return false;
+      for (auto const corner : {GridPoint{left, top}, GridPoint{left, top + 2},
+                                GridPoint{left + 2, top}, GridPoint{left + 2, top + 2}})
+      {
+        int const sign = area > 0 ? 1 : -1;
+        std::array const weights{sign * cross(b,c,corner), sign * cross(c,a,corner), sign * cross(a,b,corner)};
+        if (std::all_of(weights.begin(), weights.end(), [](int w) { return w >= 0; })
+            && !above(weights, std::abs(area))) return false;
+      }
+      for (unsigned i = 0; i < points.size(); ++i)
+      {
+        auto const j = (i + 1) % points.size();
+        auto check_axis = [&](int start, int end, int from, int to, int boundary, int other) {
+          if (start == end) return true;
+          int const denominator = std::abs(end - start);
+          int const numerator = (boundary - start) * (end > start ? 1 : -1);
+          if (numerator < 0 || numerator > denominator) return true;
+          int const value = from * denominator + (to - from) * numerator;
+          if (value < other * denominator || value > (other + 2) * denominator) return true;
+          std::array<int, 3> weights{};
+          weights[i] = denominator - numerator;
+          weights[j] = numerator;
+          return above(weights, denominator);
+        };
+        for (int edge : {0, 2})
+          if (!check_axis(points[i].x, points[j].x, points[i].y, points[j].y, left + edge, top)
+              || !check_axis(points[i].y, points[j].y, points[i].x, points[j].x, top + edge, left))
+            return false;
+      }
+      return true;
+    }
+
     void verify_liquid_lod_clearance(Bytes const& original, LodSamples const& before,
                                      Bytes const& updated, ForeverLiquid::TerrainProtection const& protection,
                                      std::vector<float> const& root_before, std::vector<float> const& root_after,
-                                     unsigned layout)
+                                     unsigned layout, std::set<std::uint16_t>* constrained_anchors = nullptr)
     {
-      bool const has_dry_ocean = protection.dryOceanCells.any();
-      if (!has_dry_ocean && protection.protectedCells.none()) return;
+      bool const has_clearance = protection.lodClearance.cells.any();
+      if (!has_clearance && protection.protectedCells.none()) return;
       auto const after = read_lod_samples(updated);
       auto read_triangles = [](Bytes const& lod, LodSamples const& samples, unsigned level) {
         auto const mlvi = required(samples.chunks, "MLVI");
@@ -476,7 +534,7 @@ namespace Noggit::Formats::ADT
           ++shown;
         }
         if (!shown) message << " none";
-        throw std::runtime_error(message.str());
+        return message.str();
       };
       auto mesh_vertex_changed = [&](std::uint16_t v) {
         return before.values[v] != after.values[v] ||
@@ -500,74 +558,108 @@ namespace Noggit::Formats::ADT
         }
 
         auto verify = [&](LodSamples const& samples, Triangle const& face, char const* description,
-                          bool check_protected, bool skirt) {
+                          bool skirt) {
           constexpr auto reaches_liquid = "Terrain LOD changes would reach native liquid coverage or its shoreline buffer.";
           auto const points = project(face, samples);
+          Triangle const* original_face = nullptr;
+          ProjectedTriangle source{};
+          bool searched = false;
+          auto find_original = [&] {
+            if (searched || skirt) return;
+            searched = true;
+            auto const origin = points.front();
+            for (auto const* parent : faces_by_chunk[bin(origin.y) * 16 + bin(origin.x)])
+            {
+              auto const projection = project(*parent, before);
+              auto const& [a,b,c] = projection;
+              if (cross(a,b,c) >= 0 || !std::all_of(points.begin(), points.end(), [&](auto p) {
+                    return cross(a,b,p) <= 0 && cross(b,c,p) <= 0 && cross(c,a,p) <= 0;
+                  })) continue;
+              if (original_face)
+              {
+                original_face = nullptr;
+                return;
+              }
+              original_face = parent;
+              source = projection;
+            }
+          };
+          auto same_surface = [&](unsigned contributions) {
+            find_original();
+            if (!original_face) return false;
+            for (unsigned i = 0; i < face.size(); ++i)
+              if ((contributions & (1u << i)) && !exact_plane_height(source, *original_face, before, points[i], samples.values[face[i]]))
+                return false;
+            return true;
+          };
           std::vector<GridPoint> contacts;
           unsigned support = 0;
           auto contact = [&](int x, int y, unsigned contributions) {
             if (contacts.size() < 6) contacts.push_back({x,y});
             support |= contributions;
           };
-          if (check_protected) visit_liquid_contacts(points, protection.protectedCells, contact);
-          if (support)
+          visit_liquid_contacts(points, protection.protectedCells, contact);
+          if (support && !same_surface(support))
           {
-            // A point or edge contact is safe if all vertices contributing
-            // to it agree exactly with the original face. Area overlaps
-            // generally require all three heights to lie on the old plane.
-            auto const origin = points.front();
-            bool same_surface = false;
-            bool found_parent = false;
-            if (!skirt)
-              for (auto const* parent : faces_by_chunk[bin(origin.y) * 16 + bin(origin.x)])
+            bool retryable = false;
+            if (constrained_anchors && original_face)
+            {
+              for (unsigned i = 0; i < original_face->size(); ++i)
               {
-                auto const source = project(*parent, before);
-                auto const& [a,b,c] = source;
-                if (cross(a,b,c) >= 0 || !std::all_of(points.begin(), points.end(), [&](auto p) {
-                      return cross(a,b,p) <= 0 && cross(b,c,p) <= 0 && cross(c,a,p) <= 0;
-                    })) continue;
-                if (found_parent)
-                {
-                  same_surface = false;
-                  break;
-                }
-                found_parent = true;
-                same_surface = true;
-                for (unsigned i = 0; i < face.size(); ++i)
-                  if (support & (1u << i))
-                    same_surface &= exact_plane_height(source, *parent, before, points[i], samples.values[face[i]]);
+                auto const anchor = (*original_face)[i];
+                if (root_before[anchor] == root_after[anchor] || before.values[anchor] == after.values[anchor]
+                    || std::abs(double(root_after[anchor]) - before.values[anchor]) > terrain_lod_tolerances.back())
+                  continue;
+                for (unsigned q = 0; q < points.size(); ++q)
+                  if ((support & (1u << q)) && cross(source[(i + 1) % 3], source[(i + 2) % 3], points[q]))
+                  {
+                    constrained_anchors->insert(anchor);
+                    retryable = true;
+                    break;
+                  }
               }
-            if (!same_surface) report(reaches_liquid, level, description, face, samples, points, contacts);
+            }
+            if (!retryable)
+              throw std::runtime_error(report(reaches_liquid, level, description, face, samples, points, contacts));
           }
           contacts.clear();
-          if (has_dry_ocean && !std::all_of(face.begin(), face.end(), [&](auto v) {
-                return above_native_ocean(samples.values[v]);
-              }))
-            visit_liquid_contacts(points, protection.dryOceanCells, [&](int x, int y, unsigned contributions) {
-              for (unsigned i = 0; i < face.size(); ++i)
-                if ((contributions & (1u << i)) && !above_native_ocean(samples.values[face[i]]))
+          bool ocean = true;
+          if (has_clearance)
+          {
+            std::array const heights{samples.values[face[0]], samples.values[face[1]], samples.values[face[2]]};
+            visit_liquid_contacts(points, protection.lodClearance.cells, [&](int x, int y, unsigned contributions) {
+              auto const ceiling = protection.lodClearance.heights[y * 128 + x];
+              // A native face can already be below the ceiling on a dry
+              // patch's fringe. Accept an exact unchanged contact there too.
+              if (same_surface(contributions)) return;
+              if (above_liquid_contact(points, heights, x, y, ceiling))
+              {
+                if (skirt && ceiling == 0.f) return;
+                if (original_face)
                 {
-                  contact(x, y, contributions);
-                  break;
+                  std::array const original_heights{before.values[(*original_face)[0]], before.values[(*original_face)[1]],
+                                                    before.values[(*original_face)[2]]};
+                  if (above_liquid_contact(source, original_heights, x, y, ceiling)) return;
                 }
+              }
+              contact(x, y, contributions);
+              ocean &= ceiling == 0.f;
             });
+          }
           if (!contacts.empty())
-            report("Terrain LOD changes in a dry native ocean patch reach its liquid plane.",
-                   level, description, face, samples, points, contacts);
+            throw std::runtime_error(report(ocean ? "Terrain LOD changes in a dry native ocean patch reach its liquid plane."
+                                                 : "Terrain LOD changes enter the verified water height of a dry native patch.",
+                                            level, description, face, samples, points, contacts));
         };
-        if (has_dry_ocean)
-          for (auto const& face : old_mesh.terrain)
-            if (!new_mesh.terrain.contains(face) || std::any_of(face.begin(), face.end(), mesh_vertex_changed))
-              verify(before, face, "original", false, false);
         for (auto const& face : new_mesh.terrain)
           if (!old_mesh.terrain.contains(face) || std::any_of(face.begin(), face.end(), mesh_vertex_changed))
-            verify(after, face, "proposed", true, false);
+            verify(after, face, "proposed", false);
         for (auto const& face : old_mesh.skirts)
           if (!new_mesh.skirts.contains(face) || std::any_of(face.begin(), face.end(), mesh_vertex_changed))
-            verify(before, face, "original skirt", true, true);
+            verify(before, face, "original skirt", true);
         for (auto const& face : new_mesh.skirts)
           if (!old_mesh.skirts.contains(face) || std::any_of(face.begin(), face.end(), mesh_vertex_changed))
-            verify(after, face, "proposed skirt", true, true);
+            verify(after, face, "proposed skirt", true);
       }
     }
 
@@ -642,9 +734,13 @@ namespace Noggit::Formats::ADT
     // the fixed MLVH grid avoids fractional vertices at clipped triangle edges.
     std::size_t rebuild_lod_mesh(Bytes& lod, Holes const& holes, bool masks_changed,
                                 bool refine_heights, std::vector<double> const* sample_deltas,
+                                std::vector<double> const* intended_deltas,
                                 std::size_t& refined_triangles,
                                 std::size_t& cut_triangles)
     {
+      if ((sample_deltas && sample_deltas->size() != grid_count)
+          || (intended_deltas && (!sample_deltas || intended_deltas->size() != grid_count)))
+        throw std::runtime_error("Invalid LOD height refinement samples.");
       auto all = chunks(lod, 0, lod.size());
       bool const has_mesh = std::any_of(all.begin(), all.end(), [](auto const& c) {
         return c.name == "MLND" || c.name == "MLVI" || c.name == "MLLL";
@@ -973,7 +1069,11 @@ namespace Noggit::Formats::ADT
           auto height_at = [&](int v) {
             return sample_deltas ? (*sample_deltas)[v] : f32(lod, hc.offset + v * 4);
           };
-          constexpr double tolerances[]{8.0,4.0,2.0,1.0};
+          // Compare the emitted surface with the requested edit even if a
+          // shoreline constraint keeps an original vertex height in the mesh.
+          auto target_height = [&](int v) {
+            return intended_deltas ? (*intended_deltas)[v] : height_at(v);
+          };
           std::size_t original_triangles = 0;
           for (std::size_t ni = 0; ni < nodes.size(); ++ni)
             if (nodes[ni].level == level) original_triangles += repaired[ni].size()/3;
@@ -993,7 +1093,7 @@ namespace Noggit::Formats::ADT
                 auto const area = cross(a,b,c);
                 if (area >= 0) throw std::runtime_error("Invalid LOD triangle during height refinement.");
                 double const za = height_at(input[i]), zb = height_at(input[i+1]), zc = height_at(input[i+2]);
-                double worst = tolerances[level];
+                double worst = terrain_lod_tolerances[level];
                 int chosen = -1;
                 for (int y = std::min({a.y,b.y,c.y}); y <= std::max({a.y,b.y,c.y}); ++y)
                   for (int x = std::min({a.x,b.x,c.x}); x <= std::max({a.x,b.x,c.x}); ++x)
@@ -1003,7 +1103,7 @@ namespace Noggit::Formats::ADT
                     if (cross(a,b,p)>0 || cross(b,c,p)>0 || cross(c,a,p)>0) continue;
                     auto v = (x&1) ? 129*129+(y/2)*128+x/2 : (y/2)*129+x/2;
                     auto const wa = double(cross(b,c,p))/area, wb = double(cross(c,a,p))/area;
-                    auto const error = std::abs(height_at(v)-(wa*za+wb*zb+(1-wa-wb)*zc));
+                    auto const error = std::abs(target_height(v)-(wa*za+wb*zb+(1-wa-wb)*zc));
                     if (error > worst) { worst = error; chosen = v; }
                   }
                 selected[ni].push_back(chosen);
@@ -1362,6 +1462,16 @@ namespace Noggit::Formats::ADT
     auto result = original_lod;
     std::vector<double> sample_deltas;
     ForeverLiquid::TerrainProtection protected_liquid;
+    std::set<std::uint16_t> constrained_anchors;
+    auto const write_native_samples = [&] {
+      for (std::size_t i = 0; i < grid_count; ++i)
+        if (output[i] != previous[i] && !constrained_anchors.contains(static_cast<std::uint16_t>(i)))
+          put_float(result, samples.heights.offset + i * 4, output[i]);
+      for (std::size_t i = 0; i < samples.skirts.size(); ++i)
+        if (double const delta = sample_deltas[samples.skirts[i]]; delta != 0.0)
+          put_float(result, samples.heights.offset + (grid_count + i) * 4,
+                    static_cast<float>(samples.values[grid_count + i] + delta));
+    };
     bool shape_changed = false;
     if (preserve_native_samples)
     {
@@ -1383,21 +1493,14 @@ namespace Noggit::Formats::ADT
         if (output[i] == previous[i]) continue;
         ++edited_samples;
         sample_deltas[i] = double(output[i]) - samples.values[i];
-        put_float(result, samples.heights.offset + i * 4, output[i]);
       }
       if (!edited_samples) return result;
 
-      for (std::size_t i = 0; i < samples.skirts.size(); ++i)
-      {
-        double const delta = sample_deltas[samples.skirts[i]];
-        if (delta != 0.0)
-          put_float(result, samples.heights.offset + (grid_count + i) * 4,
-                    static_cast<float>(samples.values[grid_count + i] + delta));
-      }
+      write_native_samples();
       shape_changed = std::any_of(sample_deltas.begin() + 1, sample_deltas.end(), [&](double delta) {
         return std::abs(delta - sample_deltas.front()) > 0.001;
       });
-      if (diagnostics) *diagnostics += "; patched native terrain samples=" + std::to_string(edited_samples);
+      if (diagnostics) *diagnostics += "; requested native terrain samples=" + std::to_string(edited_samples);
     }
     else
     {
@@ -1410,8 +1513,36 @@ namespace Noggit::Formats::ADT
     }
     std::size_t refined = 0, cut = 0;
     auto filled = rebuild_lod_mesh(result, holes, masks_changed, shape_changed || force_refinement,
-                                  preserve_native_samples ? &sample_deltas : nullptr, refined, cut);
-    verify_liquid_lod_clearance(original_lod, samples, result, protected_liquid, previous, output, layout);
+                                  preserve_native_samples ? &sample_deltas : nullptr, nullptr, refined, cut);
+    verify_liquid_lod_clearance(original_lod, samples, result, protected_liquid, previous, output, layout,
+                                &constrained_anchors);
+    if (!constrained_anchors.empty())
+    {
+      // Retain only the implicated native support points and rebuild every
+      // level with the full intended edit as the approximation target.
+      // The final pass must still prove the protected surface unchanged.
+      auto const intended_deltas = sample_deltas;
+      double deviation = 0;
+      for (auto anchor : constrained_anchors)
+      {
+        deviation = std::max(deviation, std::abs(intended_deltas[anchor]));
+        sample_deltas[anchor] = 0;
+      }
+      if (std::none_of(sample_deltas.begin(), sample_deltas.end(), [](double delta) { return delta != 0.0; }))
+        throw std::runtime_error("Preserving native liquid would leave no authored height change in the terrain LOD.");
+      result = original_lod;
+      write_native_samples();
+      refined = cut = 0;
+      filled = rebuild_lod_mesh(result, holes, masks_changed, true, &sample_deltas, &intended_deltas, refined, cut);
+      verify_liquid_lod_clearance(original_lod, samples, result, protected_liquid, previous, output, layout);
+      if (diagnostics)
+      {
+        std::ostringstream summary;
+        summary << "; constrained native LOD anchors=" << constrained_anchors.size()
+                << "; maximum anchor deviation=" << std::setprecision(9) << deviation << " yards";
+        *diagnostics += summary.str();
+      }
+    }
     // MLHD terrain bounds include skirt vertices, including appended ones.
     auto const rebuilt_chunks = chunks(result, 0, result.size());
     auto const final_heights = required(rebuilt_chunks, "MLVH");

@@ -4,6 +4,7 @@
 #include <noggit/formats/adt/ForeverTerrainDiagnostic.hpp>
 #include "ForeverWetFixtures.hpp"
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -888,6 +889,223 @@ namespace
     }
   }
 
+  double fixtureLodHeight(Bytes const& lod_bytes, unsigned level, double x, double y,
+                          Bytes const* change_from = nullptr)
+  {
+    auto const heights = body_offset(lod_bytes, "MLVH");
+    auto const reference = change_from ? body_offset(*change_from, "MLVH") : 0;
+    auto const ranges = body_offset(lod_bytes, "MLLL") + level * 20;
+    auto const indices = body_offset(lod_bytes, "MLVI");
+    auto const start = get(lod_bytes, ranges + 4), count = get(lod_bytes, ranges + 8);
+    require(count % 3 == 0 && (std::size_t{start} + count) * 2 <= get(lod_bytes, indices - 4),
+            "Malformed wet-fixture terrain triangle range.");
+    using Point = std::array<double, 2>;
+    auto const cross = [](Point a, Point b, Point c)
+    {
+      return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    };
+    std::optional<double> result;
+    for (std::size_t row = start, end = std::size_t{start} + count; row < end; row += 3)
+    {
+      std::array<Point, 3> points{};
+      std::array<double, 3> elevation{};
+      for (unsigned vertex = 0; vertex < 3; ++vertex)
+      {
+        auto const index = indices + 2 * (row + vertex);
+        auto const id = unsigned(lod_bytes.at(index)) | (unsigned(lod_bytes.at(index + 1)) << 8);
+        require(id < native_grid_vertices, "A terrain triangle references a skirt sample.");
+        elevation[vertex] = fixtureFloat(lod_bytes, heights + 4 * id);
+        if (change_from) elevation[vertex] -= fixtureFloat(*change_from, reference + 4 * id);
+        auto const center = id >= 129 * 129;
+        auto const base = center ? id - 129 * 129 : id;
+        auto const stride = center ? 128u : 129u;
+        auto const shift = center ? 0.5 : 0.;
+        points[vertex] = {base % stride + shift, base / stride + shift};
+      }
+      auto const area = cross(points[0], points[1], points[2]);
+      if (area == 0.) continue;
+      Point const target{x, y};
+      auto const a = cross(points[1], points[2], target) / area;
+      auto const b = cross(points[2], points[0], target) / area;
+      auto const c = cross(points[0], points[1], target) / area;
+      if (a < 0. || b < 0. || c < 0.) continue;
+      auto const z = a * elevation[0] + b * elevation[1] + c * elevation[2];
+      require(!result || std::abs(*result - z) <= 1e-7, "The lake floor has overlapping LOD faces at the probe.");
+      result = z;
+    }
+    require(result.has_value(), "The lake floor probe is missing its terrain face.");
+    return *result;
+  }
+
+  void windowsStrokeFixture(Bytes const& native_root, Bytes const& native_lod, std::istream& capture)
+  {
+    using Noggit::Formats::ADT::ForeverTerrainDiagnostic::replay;
+    auto const edited = replay(native_root, native_lod, capture);
+    auto const inspection = TerrainLodUpdater::inspectReference(native_root, native_lod);
+    require(inspection.usable && inspection.unique_layout == TerrainLodLayout::YOuterZeroCorner,
+            "The captured Windows stroke requires stock Azeroth 32,26 terrain alignment.");
+
+    // Match the physical native grid. Outer vertices shared by MCNKs belong
+    // to the chunk to the right/bottom (with the last tile edge clamped).
+    using Heights = std::array<std::uint32_t, 2>;
+    std::vector<std::optional<Heights>> edits(native_grid_vertices);
+    std::vector<std::size_t> anchor_copies;
+    unsigned encoded = 0, affected_chunks = 0;
+    for (auto const& chunk : fixtureChunks(native_root, 0, native_root.size()))
+    {
+      if (chunk.tag != "MCNK") continue;
+      auto const cx = get(native_root, chunk.body + 4), cy = get(native_root, chunk.body + 8);
+      auto const base = fixtureFloat(native_root, chunk.body + 112);
+      require(get(native_root, chunk.body + 112) == get(edited, chunk.body + 112),
+              "The live capture had no changed chunk height bases.");
+      auto const chunk_before = encoded;
+      for (auto const& part : fixtureChunks(native_root, chunk.body + 128, chunk.body + chunk.size))
+      {
+        if (part.tag != "MCVT") continue;
+        for (unsigned row = 0, vertex = 0; row < 17; ++row)
+          for (unsigned column = 0; column < (row % 2 ? 8 : 9); ++column, ++vertex)
+          {
+            auto const offset = part.body + vertex * 4;
+            if (get(native_root, offset) == get(edited, offset)) continue;
+            ++encoded;
+            auto const before = base + fixtureFloat(native_root, offset);
+            auto const after = base + fixtureFloat(edited, offset);
+            require(before != after, "The Windows capture had no encoding-only height changes.");
+            auto const x = cx * 16 + 2 * column + (row % 2), y = cy * 16 + row;
+            if (x == 64 && y == 192) anchor_copies.push_back(offset);
+            if (cx != std::min(x / 16, 15u) || cy != std::min(y / 16, 15u)) continue;
+            edits[brushLodIndex(x, y, *inspection.unique_layout)] = Heights{
+              std::bit_cast<std::uint32_t>(before), std::bit_cast<std::uint32_t>(after)};
+          }
+      }
+      affected_chunks += encoded != chunk_before;
+    }
+    require(encoded == 276 && affected_chunks == 6 && anchor_copies.size() == 4
+         && std::count_if(edits.begin(), edits.end(), [](auto const& sample) { return sample.has_value(); }) == 245,
+            "The capture did not reproduce all 276 recorded heights across six MCNKs and 245 physical positions.");
+
+    // These two visibly wet LOD0 lake cells were displaced by the original
+    // unconstrained rebuild, even though its literal liquid chunks survived.
+    constexpr std::array lake_probes{std::array{31.5, 116.5, 18.78675079345703},
+                                     std::array{33.5, 118.5, 18.806665688753128}};
+    for (auto const& [x, y, elevation] : lake_probes)
+    {
+      auto const water = fixtureWater(native_root, static_cast<unsigned>(x), static_cast<unsigned>(y));
+      require(water && water->base_height > elevation
+           && std::abs(fixtureLodHeight(native_lod, 0, x, y) - elevation) <= 1e-7,
+              "The Windows stroke's native lake floor controls do not match the fixture.");
+    }
+
+    auto const native_samples = body_offset(native_lod, "MLVH");
+    constexpr std::size_t retained_anchor = 96 * 129 + 32;
+    require(edits[retained_anchor].has_value(), "The Windows capture no longer edits the known shared coarse anchor.");
+    const auto anchor_stock = get(native_lod, native_samples + 4 * retained_anchor);
+    const auto anchor_delta = std::bit_cast<float>((*edits[retained_anchor])[1]) - std::bit_cast<float>(anchor_stock);
+    require(std::abs(anchor_delta - 0.028167724609375) <= 1e-10,
+            "The retained coarse sample has a different captured elevation delta.");
+    auto check_saved = [&](Bytes const& lod_bytes, bool undone)
+    {
+      auto const samples = body_offset(lod_bytes, "MLVH");
+      for (std::size_t i = 0; i < edits.size(); ++i)
+      {
+        auto const expected = edits[i] && i != retained_anchor
+          ? (*edits[i])[undone ? 0 : 1] : get(native_lod, native_samples + 4 * i);
+        require(get(lod_bytes, samples + 4 * i) == expected,
+                "The Windows stroke lost a recorded LOD height or altered an untouched native sample.");
+      }
+      require(nonTerrainLod(lod_bytes) == nonTerrainLod(native_lod),
+              "The Windows stroke changed native liquid or opaque LOD data.");
+      for (auto const& [x, y, elevation] : lake_probes)
+        require(std::abs(fixtureLodHeight(lod_bytes, 0, x, y) - elevation) <= 1e-7,
+                "The Windows stroke displaced the stock wet lake floor.");
+      check_bounds(lod_bytes);
+    };
+    std::string diagnostics;
+    auto const saved = TerrainLodUpdater::update(native_root, native_lod, edited, &diagnostics, false, true);
+    check_saved(saved, false);
+    auto const old_parts = bodies(native_lod), saved_parts = bodies(saved);
+    auto const& old_heights = old_parts.at("MLVH");
+    auto const& saved_heights = saved_parts.at("MLVH");
+    require(old_parts.at("MLSI") == saved_parts.at("MLSI")
+         && std::equal(old_heights.begin() + native_grid_vertices * 4, old_heights.end(),
+                       saved_heights.begin() + native_grid_vertices * 4, saved_heights.end()),
+            "The inland stroke changed native skirt vertices.");
+    auto const& old_indices = old_parts.at("MLVI");
+    auto const& saved_indices = saved_parts.at("MLVI");
+    std::size_t added_triangles = 0;
+    for (unsigned level = 0; level < 4; ++level)
+    {
+      auto const& source = old_parts.at("MLLL"), &updated = saved_parts.at("MLLL");
+      auto const header = level * 20;
+      auto const old_count = get(source, header + 8), new_count = get(updated, header + 8);
+      require(new_count >= old_count && new_count % 3 == 0 && new_count / 3 <= 65536,
+              "The constrained stroke produced an invalid terrain triangle count.");
+      added_triangles += (new_count - old_count) / 3;
+      auto const skirt_count = get(source, header + 12);
+      require(skirt_count == get(updated, header + 12), "The inland stroke changed the native skirt triangle count.");
+      if (skirt_count)
+      {
+        auto const from = get(source, header + 16) * 2, to = get(updated, header + 16) * 2;
+        require(std::size_t{from} + skirt_count * 2 <= old_indices.size()
+             && std::size_t{to} + skirt_count * 2 <= saved_indices.size()
+             && std::equal(old_indices.begin() + from, old_indices.begin() + from + skirt_count * 2,
+                           saved_indices.begin() + to), "The inland stroke changed native skirt triangles.");
+      }
+    }
+    require(added_triangles == 106, "The constrained stroke did not reproduce the verified local refinement.");
+    constexpr std::string_view deviation_label = "maximum anchor deviation=";
+    auto const deviation_pos = diagnostics.find(deviation_label);
+    require(diagnostics.find("; constrained native LOD anchors=1;") != std::string::npos
+         && deviation_pos != std::string::npos,
+            "The Windows stroke must report exactly one retained coarse LOD anchor.");
+    auto const deviation_start = deviation_pos + deviation_label.size();
+    std::istringstream reported(diagnostics.substr(deviation_start, diagnostics.find(';', deviation_start) - deviation_start));
+    double reported_deviation = 0.;
+    std::string unit;
+    require(bool(reported >> reported_deviation >> unit) && unit == "yards"
+         && std::abs(reported_deviation - anchor_delta) <= 1e-9,
+            "The Windows stroke reported an incorrect retained-anchor deviation.");
+    constexpr std::array limits{8., 4., 2., 1.};
+    for (unsigned level = 0; level < limits.size(); ++level)
+    {
+      auto const stored_anchor = fixtureLodHeight(saved, level, 32., 96.);
+      auto const prior_anchor = fixtureLodHeight(native_lod, level, 32., 96.);
+      require(std::abs(prior_anchor - stored_anchor) <= 1e-7,
+              "Retaining the coarse vertex changed its visible supporting surface.");
+      for (std::size_t i = 0; i < edits.size(); ++i)
+      {
+        if (!edits[i]) continue;
+        auto const center = i >= 129 * 129;
+        auto const grid = center ? i - 129 * 129 : i;
+        auto const stride = center ? 128 : 129;
+        auto const shift = center ? 0.5 : 0.;
+        auto const target = double(std::bit_cast<float>((*edits[i])[1])) - fixtureFloat(native_lod, native_samples + 4 * i);
+        auto const visible_delta = fixtureLodHeight(saved, level, grid % stride + shift, grid / stride + shift, &native_lod);
+        require(std::abs(target - visible_delta) <= limits[level] + 1e-7,
+                "The captured stroke exceeds a native LOD level's edit approximation tolerance.");
+      }
+    }
+    require(TerrainLodUpdater::update(native_root, native_lod, edited, nullptr, false, true) == saved,
+            "Replaying the exact Windows stroke produced different export bytes.");
+    require(TerrainLodUpdater::update(edited, saved, edited, nullptr, false, true) == saved,
+            "Reopening the saved Windows stroke changed bytes with no new edit.");
+    auto const undone = TerrainLodUpdater::update(edited, saved, native_root, nullptr, false, true);
+    check_saved(undone, true);
+    auto const redone = TerrainLodUpdater::update(native_root, undone, edited, nullptr, false, true);
+    check_saved(redone, false);
+
+    auto excessive = edited;
+    for (auto const offset : anchor_copies)
+      putf(excessive, offset, fixtureFloat(edited, offset) + 2.f);
+    checkTerrainRefusal(native_root, native_lod, excessive,
+                        "Terrain LOD changes would reach native liquid coverage or its shoreline buffer.");
+    auto isolated = native_root;
+    for (auto const offset : anchor_copies)
+      put(isolated, offset, get(edited, offset));
+    checkTerrainRefusal(native_root, native_lod, isolated,
+                        "Preserving native liquid would leave no authored height change in the terrain LOD.");
+  }
+
   std::uint8_t fixtureRleValue(Bytes const& bytes, std::size_t cursor, std::size_t length, std::size_t index)
   {
     auto const end = cursor + length;
@@ -1470,6 +1688,15 @@ int main(int argc, char** argv)
       std::string diagnostics;
       (void)TerrainLodUpdater::update(original, native_lod, edited, &diagnostics, false, true);
       std::cout << "PASS: the captured height edit satisfies Forever terrain LOD validation. " << diagnostics << '\n';
+      return 0;
+    }
+    if (argc > 1 && std::string_view{argv[1]} == "--windows-stroke-fixture")
+    {
+      require(argc == 5, "Usage: terrain_lod_updater --windows-stroke-fixture ROOT LOD SNAPSHOT");
+      std::ifstream capture(argv[4]);
+      require(bool(capture), "Cannot open the captured Windows stroke fixture.");
+      windowsStrokeFixture(read(argv[2]), read(argv[3]), capture);
+      std::cout << "PASS: exact 276-edit Windows stroke replay, save, reopen, undo, and redo.\n";
       return 0;
     }
     if ((argc == 3 || argc == 4) && std::string_view{argv[1]} == "--forever-wet")

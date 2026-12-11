@@ -31,6 +31,14 @@ namespace Noggit::Formats::ADT
     std::string diagnostics;
   };
 
+  struct TerrainLodBorderTile
+  {
+    std::vector<std::uint8_t> const& originalRoot;
+    std::vector<std::uint8_t> const& originalLod;
+    std::vector<std::uint8_t> const& updatedRoot;
+    std::vector<std::uint8_t> const& updatedLod;
+  };
+
   // Updates Retail LOD terrain heights, cuts current ROOT holes and fills LOD
   // openings that are solid in ROOT. The reference root determines orientation and
   // liquid baseline. Liquid meshes, depth, visibility and bounds are rebuilt from
@@ -61,6 +69,11 @@ namespace Noggit::Formats::ADT
       std::vector<std::uint8_t> const& reference_root,
       std::vector<std::uint8_t> const& updated_root);
 
+    // Verify the effective and staged files for an existing WDT neighbour.
+    // dx/dz advance in ADT coordinates, including diagonal companions.
+    static void verifySharedBorder(TerrainLodBorderTile const& tile, TerrainLodBorderTile const& neighbor,
+                                   int dx, int dz);
+
     // Throws std::runtime_error for invalid data, uncertain orientation, or
     // unsupported mesh boundaries or legacy/PBR liquid representations.
     // diagnostics receives all four orientation scores, including on rejection.
@@ -69,12 +82,16 @@ namespace Noggit::Formats::ADT
     // patches edited samples and refines their height deltas only. Dry edits
     // on a verified native liquid tile preserve its water data. Edits that
     // affect native liquid coverage, or change holes, require a new writer.
+    // changed_lod_borders reports companion directions even if the edited
+    // ROOT samples are inland and only the distant mesh reaches the border.
     [[nodiscard]] static std::vector<std::uint8_t> update(
       std::vector<std::uint8_t> const& reference_root,
       std::vector<std::uint8_t> const& original_lod,
       std::vector<std::uint8_t> const& updated_root,
       std::string* diagnostics = nullptr,
       bool force_refinement = false,
-      bool preserve_native_samples = false);
+      bool preserve_native_samples = false,
+      bool defer_shared_border_validation = false,
+      std::vector<std::array<int, 2>>* changed_lod_borders = nullptr);
   };
 }

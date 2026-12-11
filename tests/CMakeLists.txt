@@ -7,6 +7,7 @@ enable_testing()
 set(NOGGIT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../src")
 set(NOGGIT_FOREVER_FIXTURE_DIR "" CACHE PATH "Directory containing the original Forever 71037 azeroth_31_28 split tile")
 set(NOGGIT_FOREVER_WET_FIXTURE_DIR "" CACHE PATH "Directory containing original Forever 71037 wet Azeroth split tiles")
+set(NOGGIT_FOREVER_SEAM_PROJECT_FIXTURE_DIR "" CACHE PATH "Directory containing the optional Azeroth 31,26 and 32,26 project ROOT and LOD fixtures")
 function(noggit_test name)
   cmake_parse_arguments(TEST "" "" "ARGS" ${ARGN})
   add_executable(${name} ${TEST_UNPARSED_ARGUMENTS})
@@ -48,6 +49,16 @@ if(NOGGIT_FOREVER_WET_FIXTURE_DIR)
   if(NOT forever_wet_tiles)
     message(WARNING "No matching stock Forever wet Azeroth ROOT and terrain LOD files found.")
   endif()
+  if("31_26" IN_LIST forever_wet_tiles AND "32_26" IN_LIST forever_wet_tiles)
+    add_test(NAME forever_native_shared_border_71037
+      COMMAND terrain_lod_updater --paired-seam-fixture "${NOGGIT_FOREVER_WET_FIXTURE_DIR}"
+        "${CMAKE_CURRENT_LIST_DIR}/fixtures/azeroth-31-26-seam-pending.txt")
+  endif()
+endif()
+if(NOGGIT_FOREVER_SEAM_PROJECT_FIXTURE_DIR)
+  add_test(NAME forever_native_shared_border_project_71037
+    COMMAND terrain_lod_updater --paired-seam-fixture "${NOGGIT_FOREVER_SEAM_PROJECT_FIXTURE_DIR}"
+      "${CMAKE_CURRENT_LIST_DIR}/fixtures/azeroth-31-26-seam-pending.txt")
 endif()
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
@@ -91,6 +102,7 @@ if(Python3_Interpreter_FOUND)
   add_custom_command(OUTPUT "${save_modes_source}"
     COMMAND "${Python3_EXECUTABLE}" -B "${save_modes_tool}" --output "${save_modes_source}"
     DEPENDS "${save_modes_tool}" "${NOGGIT_SOURCE}/noggit/map_index.cpp"
+      "${NOGGIT_SOURCE}/noggit/formats/adt/ShadowlandsADTCodec.cpp"
       "${NOGGIT_SOURCE}/noggit/Action.cpp" "${NOGGIT_SOURCE}/noggit/Alphamap.cpp"
       "${NOGGIT_SOURCE}/noggit/MapChunk.cpp" "${NOGGIT_SOURCE}/noggit/MapChunk.h"
       "${NOGGIT_SOURCE}/noggit/MapTile.cpp" "${NOGGIT_SOURCE}/noggit/MapTileModern.cpp"

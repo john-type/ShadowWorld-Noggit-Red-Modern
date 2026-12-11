@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -39,14 +42,43 @@ namespace
 
 namespace Noggit::Formats::ADT
 {
-  struct ForeverSaveBatch { std::vector<int> files; };
+  using TerrainBytes = std::vector<std::uint8_t>;
+  using ForeverExportFiles = std::vector<std::pair<std::string, TerrainBytes>>;
+  struct ForeverSaveBatch
+  {
+    ForeverExportFiles files;
+    std::vector<std::function<void(ForeverExportFiles const&)>> validateTerrainBorders;
+  };
   struct ShadowlandsADTCodec
   {
-    static void commitForeverSaveBatch(ForeverSaveBatch const& batch)
+    static void commitForeverSaveBatch(ForeverSaveBatch const& batch);
+  };
+  std::vector<int> stagedTileIds(ForeverExportFiles const& files)
+  {
+    std::vector<int> ids;
+    for (auto const& file : files) ids.push_back(std::stoi(file.first));
+    return ids;
+  }
+  void save_parts(ForeverExportFiles const& files)
+  {
+    if (failCommit) throw std::runtime_error("Simulated batch commit failure");
+    ++batches;
+    published = stagedTileIds(files);
+  }
+  struct TerrainLodBorderTile
+  {
+    TerrainBytes const& root_before, lod_before, root_after, lod_after;
+  };
+  struct TerrainLodUpdater
+  {
+    static inline std::vector<std::array<unsigned, 8>> verified_sources;
+    static void verifySharedBorder(TerrainLodBorderTile const& current, TerrainLodBorderTile const& neighbor,
+                                   int dx, int dz)
     {
-      if (failCommit) throw std::runtime_error("Simulated batch commit failure");
-      ++batches;
-      published = batch.files;
+      check(dx == 1 && dz == 0, "Unexpected mock companion direction");
+      verified_sources.push_back({current.root_before.at(0), current.lod_before.at(0),
+        current.root_after.at(0), current.lod_after.at(0), neighbor.root_before.at(0), neighbor.lod_before.at(0),
+        neighbor.root_after.at(0), neighbor.lod_after.at(0)});
     }
   };
 }
@@ -71,7 +103,7 @@ namespace BlizzardArchive
     struct FileKey
     {
       std::string path;
-      unsigned id;
+      unsigned id = 0;
     };
   }
   struct ClientData
@@ -80,10 +112,28 @@ namespace BlizzardArchive
     {
       std::string getPath(unsigned id) const { return id ? "terrain-" + std::to_string(id) : std::string{}; }
     } list;
+    std::map<std::string, std::vector<std::uint8_t>> assets;
     ClientVersion version() const { return ClientVersion::FOREVER; }
     ListfileSource const* listfile() const { return &list; }
     bool exists(Listfile::FileKey const&) const { return true; }
-    static std::string normalizeFilenameInternal(std::string filename) { return filename; }
+    static std::string normalizeFilenameInternal(std::string filename)
+    {
+      for (auto& letter : filename)
+        letter = letter == '\\' ? '/' : static_cast<char>(std::tolower(static_cast<unsigned char>(letter)));
+      return filename;
+    }
+  };
+  struct ClientFile
+  {
+    std::vector<std::uint8_t> const* bytes = nullptr;
+    ClientFile(Listfile::FileKey const& filename, ClientData* client)
+    {
+      auto const asset = client->assets.find(filename.path);
+      if (asset != client->assets.end()) bytes = &asset->second;
+    }
+    bool isEof() const { return !bytes; }
+    std::size_t getSize() const { return bytes ? bytes->size() : 0; }
+    auto getBuffer() const { return bytes ? bytes->data() : nullptr; }
   };
 }
 namespace Noggit::Application
@@ -165,6 +215,7 @@ struct MapTile
   bool loaded = true;
   bool failStage = false;
   bool failObjectValidation = false;
+  std::function<void(Noggit::Formats::ADT::ForeverExportFiles const&)> validateTerrainBorder;
   bool _new_split_tile = false;
   bool _forever_liquid_edited = false;
   unsigned _chunk_update_flags = 0;
@@ -210,8 +261,13 @@ struct MapTile
     }
     if (changed.load())
     {
+      if (validateTerrainBorder)
+      {
+        check(batch != nullptr, "A native terrain border was staged without a validation batch");
+        batch->validateTerrainBorders.push_back(validateTerrainBorder);
+      }
       if (batch)
-        batch->files.push_back(id);
+        batch->files.emplace_back(std::to_string(id), Noggit::Formats::ADT::TerrainBytes{});
       else
       {
         published.push_back(id);
@@ -244,6 +300,7 @@ struct MapIndex;
 struct World
 {
   MapIndex& mapIndex;
+  std::string basename = "Azeroth";
   struct Horizon
   {
     void update_horizon_tile(MapTile* tile) { refreshed.push_back(tile->id); }
@@ -291,6 +348,12 @@ struct MapIndex
   void save() { throw std::logic_error("Unexpected WDT rebuild"); }
   void saveMaxUID() {}
   bool tileLoaded(TileIndex const& tile) const { return mTiles[tile.z][tile.x].tile->loaded; }
+  bool hasTile(TileIndex const& tile) const { return getTile(tile) != nullptr; }
+  bool has_unsaved_changes(TileIndex const& tile) const
+  {
+    auto const* target = getTile(tile);
+    return target && target->loaded && target->hasPendingForeverEdits();
+  }
   MapTile* getTile(TileIndex const& tile) const
   {
     return tile.is_valid() ? mTiles[tile.z][tile.x].tile.get() : nullptr;
@@ -301,7 +364,7 @@ struct MapIndex
   void setChanged(MapTile* tile);
   std::string const& lastSaveFailure() const { return _last_save_failure; }
   bool saveall(World*, derived_save_policy);
-  bool saveForeverLoadedTiles(World*, derived_save_policy);
+  bool saveForeverLoadedTiles(World*, derived_save_policy, MapTile* only_tile = nullptr);
   bool saveTile(TileIndex const&, World*, bool, derived_save_policy);
   bool saveChanged(World*, bool, derived_save_policy);
 };
@@ -533,13 +596,14 @@ void testSaveModeSelectionAndFailures()
   published.clear();
   completed.clear();
   refreshed.clear();
+  auto const committed_batches = batches;
   check(!map.saveChanged(&world, false, rebuild), "A staging failure should fail Save Changed");
   check(staged == std::vector{0, 1} && published.empty() && completed.empty() && refreshed.empty(),
         "Staging failure published or completed an earlier tile");
   check(map.lastSaveFailure().find("Azeroth tile (1,0): simulated native save failure") != std::string::npos,
         "Save Changed lost the tile and validation reason from the failed staging operation");
   check(current.changed && neighbor.changed && current.foreverObjectEdits() == std::set<unsigned>{10}
-        && neighbor.foreverObjectEdits() == std::set<unsigned>{20} && batches == 2
+        && neighbor.foreverObjectEdits() == std::set<unsigned>{20} && batches == committed_batches
         && (current.getChunk(0, 0)->saveEditFlags() & ChunkUpdateFlags::ALPHAMAP)
         && (neighbor.getChunk(0, 0)->saveEditFlags() & ChunkUpdateFlags::HOLES),
         "Staging failure discarded pending edits");
@@ -554,10 +618,8 @@ void testSaveModeSelectionAndFailures()
         "Final object validation committed an incomplete batch or discarded the failure reason");
   neighbor.failObjectValidation = false;
   failCommit = true;
-  refused = false;
-  try { map.saveall(&world, rebuild); }
-  catch (std::runtime_error const&) { refused = true; }
-  check(refused && published.empty() && completed.empty() && current.changed && neighbor.changed,
+  check(!map.saveall(&world, rebuild) && published.empty() && completed.empty() && current.changed && neighbor.changed
+          && map.lastSaveFailure() == "Simulated batch commit failure",
         "Batch commit failure discarded pending edits");
 
   failCommit = false;
@@ -567,9 +629,145 @@ void testSaveModeSelectionAndFailures()
         "Retry did not publish and complete every affected tile together");
 }
 
+void testTerrainBorderBatches()
+{
+  using namespace Noggit::Formats::ADT;
+  clearWrites();
+  MapIndex map;
+  World world{map};
+  auto& west = *map.mTiles[0][0].tile;
+  auto& east = *map.mTiles[0][1].tile;
+  west._world = east._world = &world;
+  auto* west_edge = west.getChunk(15, 7);
+  auto* east_edge = east.getChunk(0, 7);
+  west_edge->captureSavedHeights();
+  east_edge->captureSavedHeights();
+  west_edge->mVertices[8].y = east_edge->mVertices[0].y = 2.f;
+  west_edge->registerChunkUpdate(ChunkUpdateFlags::VERTEX);
+  east_edge->registerChunkUpdate(ChunkUpdateFlags::VERTEX);
+
+  std::vector<int> checked_tiles;
+  auto validate_shared_edge = [&](int tile, int neighbor, ForeverExportFiles const& files)
+  {
+    checked_tiles.push_back(tile);
+    auto const tiles = stagedTileIds(files);
+    if (std::ranges::find(tiles, neighbor) == tiles.end())
+      throw std::runtime_error("The terrain edit needs the matching candidate of Forever tile "
+                               + std::to_string(neighbor) + ",0. Use Save Changed or Save All.");
+    if (west_edge->mVertices[8].y != east_edge->mVertices[0].y)
+      throw std::runtime_error("The candidate edges disagree between Forever tiles 0,0 and 1,0.");
+  };
+  west.validateTerrainBorder = [&](auto const& files) { validate_shared_edge(0, 1, files); };
+  east.validateTerrainBorder = [&](auto const& files) { validate_shared_edge(1, 0, files); };
+
+  for (int tile : {0, 1})
+  {
+    clearWrites();
+    checked_tiles.clear();
+    auto const missing = "matching candidate of Forever tile " + std::to_string(1 - tile) + ",0";
+    check(!map.saveTile({tile, 0}, &world, false, rebuild) && staged == std::vector{tile}
+            && map.lastSaveFailure().find(missing) != std::string::npos
+            && checked_tiles == staged && published.empty() && completed.empty() && batches == 0
+            && west.hasPendingForeverEdits() && east.hasPendingForeverEdits(),
+          "Save Current published a height edit with a pending counterpart on the neighboring tile");
+  }
+
+  clearWrites();
+  checked_tiles.clear();
+  east.failStage = true;
+  check(!map.saveChanged(&world, false, rebuild) && staged == std::vector{0, 1}
+          && checked_tiles.empty() && published.empty() && completed.empty()
+          && west.hasPendingForeverEdits() && east.hasPendingForeverEdits(),
+        "A neighbor's staging failure validated or published a partial terrain batch");
+
+  clearWrites();
+  east.failStage = false;
+  east_edge->mVertices[0].y = 3.f;
+  check(!map.saveall(&world, rebuild) && staged == std::vector{0, 1}
+          && checked_tiles == std::vector{0} && published.empty() && completed.empty() && batches == 0
+          && map.lastSaveFailure().find("candidate edges disagree") != std::string::npos
+          && west.hasPendingForeverEdits() && east.hasPendingForeverEdits(),
+        "Border validation failed to hold the full staged batch with mismatched edges");
+
+  clearWrites();
+  checked_tiles.clear();
+  east_edge->mVertices[0].y = 2.f;
+  failCommit = true;
+  auto const commit_failed = !map.saveChanged(&world, false, rebuild);
+  failCommit = false;
+  check(commit_failed && staged == std::vector{0, 1} && checked_tiles == staged
+          && published.empty() && completed.empty() && refreshed.empty() && batches == 0
+          && west.hasPendingForeverEdits() && east.hasPendingForeverEdits(),
+        "A commit failure discarded either tile after successful border validation");
+
+  clearWrites();
+  checked_tiles.clear();
+  check(map.saveChanged(&world, false, rebuild) && staged == std::vector{0, 1}
+          && checked_tiles == staged && published == staged && completed == staged && refreshed == staged
+          && batches == 1 && !west.hasPendingForeverEdits() && !east.hasPendingForeverEdits()
+          && map.lastSaveFailure().empty(),
+        "Save Changed failed to validate, publish and complete the matching terrain tiles together");
+}
+
+void testUnloadedTerrainCompanion()
+{
+  using namespace Noggit::Formats::ADT;
+  clearWrites();
+  MapIndex map;
+  World world{map};
+  auto& current = *map.mTiles[0][0].tile;
+  auto& companion = *map.mTiles[0][1].tile;
+  current._world = companion._world = &world;
+  companion.loaded = false;
+  auto* edge = current.getChunk(15, 7);
+  edge->captureSavedHeights();
+  edge->mVertices[7].y = 2.f;
+  edge->registerChunkUpdate(ChunkUpdateFlags::VERTEX);
+
+  BlizzardArchive::ClientData client;
+  std::string const current_root = "world/maps/azeroth/azeroth_0_0.adt";
+  std::string const current_lod = "world/maps/azeroth/azeroth_0_0_lod.adt";
+  std::string const adjacent_root = "world/maps/azeroth/azeroth_1_0.adt";
+  std::string const adjacent_lod = "world/maps/azeroth/azeroth_1_0_lod.adt";
+  client.assets = {{current_root, {1}}, {current_lod, {2}}, {adjacent_root, {3}}};
+  ForeverExportFiles candidates{{current_root, {5}}, {current_lod, {6}}};
+  auto& verified = TerrainLodUpdater::verified_sources;
+  verified.clear();
+  unsigned border_checks = 0;
+  current.validateTerrainBorder = [&](auto const& files)
+  {
+    ++border_checks;
+    check(stagedTileIds(files) == std::vector{0} && !companion.loaded,
+          "Checking the apron pulled an unmodified, unloaded neighbor into the save set");
+    validate_forever_terrain_borders(world, current.index, &client, candidates, {{1, 0}});
+  };
+
+  check(!map.saveChanged(&world, false, rebuild) && staged == std::vector{0}
+          && border_checks == 1 && published.empty() && completed.empty() && current.hasPendingForeverEdits()
+          && map.lastSaveFailure().find("border shared with tile 1,0") != std::string::npos
+          && map.lastSaveFailure().find(adjacent_lod) != std::string::npos && verified.empty(),
+        "Missing companion backing did not hold the edit for a retry");
+  clearWrites();
+  client.assets[adjacent_lod] = {4};
+  check(map.saveTile({0, 0}, &world, false, rebuild) && staged == std::vector{0}
+          && border_checks == 2 && published == staged && completed == staged && refreshed == staged
+          && !companion.loaded && !companion.hasPendingForeverEdits() && !current.hasPendingForeverEdits()
+          && verified == std::vector{std::array<unsigned, 8>{1, 2, 5, 6, 3, 4, 3, 4}}
+          && batches == 1 && map.lastSaveFailure().empty(),
+        "Save Current did not publish just the edited tile after verifying an unloaded companion");
+
+  candidates.emplace_back("World\\Maps\\Azeroth\\Azeroth_1_0.adt", TerrainBytes{7});
+  candidates.emplace_back("World\\Maps\\Azeroth\\Azeroth_1_0_lod.adt", TerrainBytes{8});
+  validate_forever_terrain_borders(world, current.index, &client, candidates, {{1, 0}});
+  check(verified.back() == std::array<unsigned, 8>{1, 2, 5, 6, 3, 4, 7, 8},
+        "Border verification ignored the staged companion or altered its native reference");
+}
+
 int main()
 {
   testLoadedLayersAndUndo();
   testSaveModeSelectionAndFailures();
+  testTerrainBorderBatches();
+  testUnloadedTerrainCompanion();
   std::cout << "Forever tile load, edit epochs, Save Changed, Save All and Save Current passed\n";
 }

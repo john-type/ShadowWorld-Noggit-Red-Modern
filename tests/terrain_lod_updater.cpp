@@ -2,6 +2,7 @@
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
 #include <noggit/formats/adt/ForeverLiquidFootprint.hpp>
 #include <noggit/formats/adt/ForeverTerrainDiagnostic.hpp>
+#include <noggit/formats/adt/ForeverTerrainSeam.hpp>
 #include "ForeverWetFixtures.hpp"
 #include <algorithm>
 #include <bit>
@@ -544,6 +545,28 @@ namespace
     return before;
   }
 
+  std::vector<FixtureHeight> fixtureCornerCopies(Bytes const& root_bytes, unsigned x, unsigned y)
+  {
+    require(x <= 128 && y <= 128, "Fixture corner is outside the tile.");
+    std::vector<FixtureHeight> copies;
+    for (auto const& chunk : fixtureChunks(root_bytes, 0, root_bytes.size()))
+    {
+      if (chunk.tag != "MCNK") continue;
+      require(chunk.size >= 128, "Incomplete fixture MCNK header.");
+      auto const cx = get(root_bytes, chunk.body + 4) * 8;
+      auto const cy = get(root_bytes, chunk.body + 8) * 8;
+      if (x < cx || x > cx + 8 || y < cy || y > cy + 8) continue;
+      for (auto const& terrain : fixtureChunks(root_bytes, chunk.body + 128, chunk.body + chunk.size))
+      {
+        if (terrain.tag != "MCVT") continue;
+        require(terrain.size == 145 * 4, "Invalid fixture MCVT size.");
+        copies.push_back({terrain.body + 4 * (17 * (y - cy) + x - cx), fixtureFloat(root_bytes, chunk.body + 112)});
+      }
+    }
+    require(!copies.empty(), "Missing fixture MCVT corner.");
+    return copies;
+  }
+
   enum class FixtureBrush { Sculpt, Flatten, Blur };
 
   struct BrushStroke
@@ -797,6 +820,147 @@ namespace
                               std::string_view reason = "Terrain edit intersects native liquid coverage or its shoreline buffer")
   {
     checkTerrainRefusal(native_root, native_lod, adjustFixtureCenter(native_root, x, y, delta), reason);
+  }
+
+  void nativePairedSeamFixture(std::filesystem::path const& directory, std::istream& pending_capture)
+  {
+    using Noggit::Formats::ADT::TerrainLodBorderTile;
+    auto const west_root = read(directory / "azeroth_31_26.adt");
+    auto const west_lod = read(directory / "azeroth_31_26_lod.adt");
+    auto const east_root = read(directory / "azeroth_32_26.adt");
+    auto const east_lod = read(directory / "azeroth_32_26_lod.adt");
+
+    bool mismatch_rejected = false;
+    try
+    {
+      (void)Noggit::Formats::ADT::ForeverTerrainDiagnostic::replay(west_root, west_lod, pending_capture);
+    }
+    catch (std::runtime_error const& error)
+    {
+      require(std::string_view{error.what()} == "Snapshot baseline does not match the supplied ROOT and LOD files.",
+              "The pending Windows capture failed for a reason other than its baseline mismatch.");
+      mismatch_rejected = true;
+    }
+    require(mismatch_rejected, "The two-row capture requires the exact source files from the user's project.");
+
+    auto alter_border = [&](unsigned row, std::array<float, 2> const& amounts, Bytes& west, Bytes& east)
+    {
+      for (unsigned y : {row, row + 1})
+      {
+        auto const left = fixtureCornerCopies(west_root, 128, y);
+        auto const right = fixtureCornerCopies(east_root, 0, y);
+        auto const before = left.back().base + fixtureFloat(west_root, left.back().offset);
+        auto const target = before + amounts[y - row];
+        for (auto const& corner : left)
+        {
+          require(std::abs(corner.base + fixtureFloat(west_root, corner.offset) - before) < 0.00001f,
+                  "Source tile's copies disagree at the regression seam.");
+          putf(west, corner.offset, target - corner.base);
+        }
+        for (auto const& corner : right)
+        {
+          require(std::abs(corner.base + fixtureFloat(east_root, corner.offset) - before) < 0.00001f,
+                  "Neighbor tile's copies disagree at the regression seam.");
+          putf(east, corner.offset, target - corner.base);
+        }
+      }
+    };
+    auto const deferred = [](Bytes const& original, Bytes const& lod, Bytes const& edited,
+                             std::vector<std::array<int, 2>>* changed_borders = nullptr)
+    {
+      return TerrainLodUpdater::update(original, lod, edited, nullptr, false, true, true, changed_borders);
+    };
+    auto const verify = [](TerrainLodBorderTile const& west, TerrainLodBorderTile const& east)
+    {
+      TerrainLodUpdater::verifySharedBorder(west, east, 1, 0);
+      TerrainLodUpdater::verifySharedBorder(east, west, -1, 0);
+    };
+    auto const west_layout = TerrainLodUpdater::inspectReference(west_root, west_lod).unique_layout;
+    auto const east_layout = TerrainLodUpdater::inspectReference(east_root, east_lod).unique_layout;
+    require(west_layout && east_layout, "The paired seam fixture requires each tile's verified LOD orientation.");
+    auto coarse_only = west_lod;
+    auto const west_height_table = body_offset(west_lod, "MLVH");
+    auto const corner = west_height_table + 4 * brushLodIndex(256, 256, *west_layout);
+    putf(coarse_only, corner, fixtureFloat(west_lod, corner) + 0.125f);
+    std::vector<std::array<int, 2>> const corner_neighbors{{0, 1}, {1, 0}, {1, 1}};
+    using Noggit::Formats::ADT::ForeverTerrainSeam::changed_directions;
+    require(changed_directions(west_lod, coarse_only, 1u << static_cast<unsigned>(*west_layout)) == corner_neighbors,
+            "A coarse-only corner change must schedule its two cardinal and its diagonal companion tiles.");
+
+    struct SeamEdit { unsigned row; std::array<float, 2> amounts; };
+    // The last case reproduces the user-reported deltas independently on
+    // both matching fixture edges. It does not replay the unmatched capture.
+    constexpr std::array edits{
+      SeamEdit{80, {0.125f, 0.125f}},
+      SeamEdit{117, {0.125f, 0.125f}},
+      SeamEdit{117, {0.012454986572265625f, 0.0366992950439453125f}},
+    };
+    for (auto const& [row, amounts] : edits)
+    {
+      for (unsigned y : {row, row + 1})
+        require(!fixtureWater(west_root, 127, y) && !fixtureWater(east_root, 0, y),
+                "The seam test cells must be dry on both adjacent tiles.");
+      auto west = west_root, east = east_root;
+      alter_border(row, amounts, west, east);
+      checkTerrainRefusal(west_root, west_lod, west,
+                          "Terrain edit reaches the shared border of a native liquid tile.");
+      std::vector<std::array<int, 2>> west_borders, east_borders;
+      auto const west_export = deferred(west_root, west_lod, west, &west_borders);
+      auto const east_export = deferred(east_root, east_lod, east, &east_borders);
+      require(std::ranges::find(west_borders, std::array{1, 0}) != west_borders.end()
+           && std::ranges::find(east_borders, std::array{-1, 0}) != east_borders.end(),
+              "The changed coarse edges must schedule each tile's companion for validation.");
+      TerrainLodBorderTile const left{west_root, west_lod, west, west_export};
+      TerrainLodBorderTile const right{east_root, east_lod, east, east_export};
+      verify(left, right);
+      require(west_export != west_lod && east_export != east_lod
+           && nonTerrainLod(west_export) == nonTerrainLod(west_lod)
+           && nonTerrainLod(east_export) == nonTerrainLod(east_lod),
+              "A verified two-tile seam edit failed to update terrain or changed native liquid bytes.");
+      for (unsigned y : {row, row + 1})
+      {
+        auto const authored = fixtureCornerCopies(west, 128, y).back();
+        auto const expected = authored.base + fixtureFloat(west, authored.offset);
+        auto const left_sample = body_offset(west_export, "MLVH") + 4 * brushLodIndex(256, 2 * y, *west_layout);
+        auto const right_sample = body_offset(east_export, "MLVH") + 4 * brushLodIndex(0, 2 * y, *east_layout);
+        require(std::abs(fixtureFloat(west_export, left_sample) - expected) < 0.00001f
+             && std::abs(fixtureFloat(east_export, right_sample) - expected) < 0.00001f,
+                "Both visible terrain LOD grids must carry the authored shared-edge heights.");
+      }
+      require(deferred(west_root, west_lod, west) == west_export && deferred(east_root, east_lod, east) == east_export,
+              "Replaying a verified two-tile border edit produced different export bytes.");
+      require(deferred(west, west_export, west) == west_export && deferred(east, east_export, east) == east_export,
+              "Reopening both sides of the seam changed bytes without an edit.");
+
+      TerrainLodBorderTile const unchanged_neighbor{east_root, east_lod, east_root, east_lod};
+      rejects([&] { verify(left, unchanged_neighbor); });
+      Bytes const malformed_neighbor;
+      rejects([&] { verify(left, {east_root, malformed_neighbor, east, east_export}); });
+      if (row == 80)
+      {
+        auto mismatched = east_export;
+        // Stock LOD levels 1 through 3 reference the right tile's west
+        // edge vertex (0,80). A matching ROOT alone cannot prove this seam.
+        auto const sample = body_offset(mismatched, "MLVH") + 4 * brushLodIndex(0, 2 * row, *east_layout);
+        putf(mismatched, sample, fixtureFloat(mismatched, sample) + 0.5f);
+        rejects([&] { verify(left, {east_root, east_lod, east, mismatched}); });
+      }
+    }
+
+    // A dry interior vertex can fall in the neighboring raster's apron even
+    // when it has no matching vertex on the physical shared edge.
+    auto const west_inner = adjustFixtureCenter(west_root, 127, 80, 0.125f);
+    auto const west_inner_export = deferred(west_root, west_lod, west_inner);
+    verify({west_root, west_lod, west_inner, west_inner_export}, {east_root, east_lod, east_root, east_lod});
+    require(nonTerrainLod(west_inner_export) == nonTerrainLod(west_lod),
+            "The one-sided dry apron edit changed native liquid bytes.");
+
+    auto west = west_root, east = east_root;
+    require(fixtureWater(west_root, 127, 26).has_value() && fixtureWater(east_root, 0, 26).has_value(),
+            "The negative seam control must reach authored ocean on both tiles.");
+    alter_border(26, {0.125f, 0.125f}, west, east);
+    rejects([&] { (void)deferred(west_root, west_lod, west); });
+    rejects([&] { (void)deferred(east_root, east_lod, east); });
   }
 
   Bytes checkBrushSave(Bytes const& native_root, Bytes const& native_lod, BrushPatch const& brush)
@@ -1697,6 +1861,15 @@ int main(int argc, char** argv)
       require(bool(capture), "Cannot open the captured Windows stroke fixture.");
       windowsStrokeFixture(read(argv[2]), read(argv[3]), capture);
       std::cout << "PASS: exact 276-edit Windows stroke replay, save, reopen, undo, and redo.\n";
+      return 0;
+    }
+    if (argc > 1 && std::string_view{argv[1]} == "--paired-seam-fixture")
+    {
+      require(argc == 4, "Usage: terrain_lod_updater --paired-seam-fixture TILE_DIRECTORY PENDING_CAPTURE");
+      std::ifstream capture(argv[3]);
+      require(bool(capture), "Cannot open the pending Windows seam capture.");
+      nativePairedSeamFixture(argv[2], capture);
+      std::cout << "PASS: independent Azeroth 31,26 / 32,26 shared-border edits; Windows capture still requires its original inputs.\n";
       return 0;
     }
     if ((argc == 3 || argc == 4) && std::string_view{argv[1]} == "--forever-wet")

@@ -41,8 +41,15 @@ def main():
     track_normals = extract(
         chunk, "  if (_saved_heights && !explicit_edit)", "void MapChunk::updateNormalsData()"
     )
+    commit = extract(
+        read("formats/adt/ShadowlandsADTCodec.cpp"),
+        "  void ShadowlandsADTCodec::commitForeverSaveBatch(",
+        "  bool ShadowlandsADTCodec::saveFromLegacy(",
+    )
     methods = (
         extract(read("MapChunk.h"), "enum ChunkUpdateFlags", "class MapChunk"),
+        f"\nnamespace Noggit::Formats::ADT\n{{\n{commit}}}\n",
+        extract(tile, "  void validate_forever_terrain_borders(", "\n}\n\n\nMapTile::MapTile("),
         extract(index, "bool MapIndex::canSaveForeverCoverage(", "MapIndex::TileRange<false>"),
         extract(index, "bool MapIndex::saveall ", "void MapIndex::save()"),
         extract(index, "bool MapIndex::saveTile(", "bool MapIndex::hasAGlobalWMO()"),

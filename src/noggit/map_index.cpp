@@ -365,15 +365,16 @@ bool MapIndex::saveall (World* world, derived_save_policy derived)
   return success;
 }
 
-bool MapIndex::saveForeverLoadedTiles(World* world, derived_save_policy derived)
+bool MapIndex::saveForeverLoadedTiles(World* world, derived_save_policy derived, MapTile* only_tile)
 {
   using namespace Noggit::Formats::ADT;
   ForeverSaveBatch batch;
   std::vector<MapTile*> processed;
   for (auto* tile : loaded_tiles())
   {
-    // Untouched native tiles already have a complete file in the project or
-    // client archive. Both save modes only stage tiles with pending edits.
+    if (only_tile && tile != only_tile) continue;
+    // Untouched native tiles already have complete files in the project or
+    // client archive. Only stage tiles with pending edits.
     if (!tile->hasPendingForeverEdits())
     {
       if (tile->changed.exchange(false) && !tile->loading_failed())
@@ -394,8 +395,17 @@ bool MapIndex::saveForeverLoadedTiles(World* world, derived_save_policy derived)
       _last_save_failure = tile->lastSaveFailure();
       return false;
     }
-  if (!batch.files.empty())
-    ShadowlandsADTCodec::commitForeverSaveBatch(batch);
+  try
+  {
+    if (!batch.files.empty() || !batch.validateTerrainBorders.empty())
+      ShadowlandsADTCodec::commitForeverSaveBatch(batch);
+  }
+  catch (std::exception const& error)
+  {
+    _last_save_failure = error.what();
+    LogError << "[ADT Save] " << _last_save_failure << std::endl;
+    return false;
+  }
   for (auto* tile : processed)
   {
     tile->completeForeverSave();
@@ -736,7 +746,8 @@ bool MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded,
       : "The current view is outside the map's tile grid.";
     return false;
   }
-  if (isForeverClient() && !save_unloaded)
+  bool const is_forever = isForeverClient();
+  if (is_forever && !save_unloaded)
   {
     auto const* current = mTiles[tile.z][tile.x].tile.get();
     auto const& current_edits = current->foreverObjectEdits();
@@ -754,7 +765,7 @@ bool MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded,
     save();
 
 	// save given tile
-	if (save_unloaded && !isForeverClient())
+	if (save_unloaded && !is_forever)
   {
     auto* current = mTiles[tile.z][tile.x].tile.get();
     current->initEmptyChunks();
@@ -765,14 +776,9 @@ bool MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded,
 
 	if (tileLoaded(tile))
 	{
-    saveMaxUID();
     auto* current = mTiles[tile.z][tile.x].tile.get();
-    if (isForeverClient() && !current->hasPendingForeverEdits())
-    {
-      if (current->changed.exchange(false) && !current->loading_failed())
-        current->completeForeverSave();
-      return true;
-    }
+    if (is_forever) return saveForeverLoadedTiles(world, derived, current);
+    saveMaxUID();
     if (!current->saveTile(world, derived))
     {
       _last_save_failure = current->lastSaveFailure();

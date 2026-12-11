@@ -42,6 +42,7 @@ namespace Noggit::Formats::ADT::ForeverLiquid
     Footprint protectedCells;
     Footprint dryOceanCells;
     CeilingGrid lodClearance;
+    Footprint authoredShore;
   };
 
   namespace detail
@@ -326,7 +327,7 @@ namespace Noggit::Formats::ADT::ForeverLiquid
       return result;
     }
 
-    inline bool dryOceanSample(Bytes const& raster, unsigned x, unsigned y)
+    inline bool dryOceanSample(Bytes const& raster, int x, int y)
     {
       auto const p = ((y + 2) * 132 + x + 2) * 8;
       return RetailLiquid::word(raster, p, 2) > 0x8000u
@@ -339,9 +340,9 @@ namespace Noggit::Formats::ADT::ForeverLiquid
       // Native raster sample (x+2,y+2) carries the depth for ROOT cell (x,y).
       // Require the surrounding samples to agree that it is dry. readPatches
       // verifies finiteness before we inspect the half-float sign and zero bits.
-      for (unsigned ny = y - 1; ny <= y + 1; ++ny)
-        for (unsigned nx = x - 1; nx <= x + 1; ++nx)
-          if (!dryOceanSample(raster, nx, ny)) return false;
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
+          if (!dryOceanSample(raster, int(x) + dx, int(y) + dy)) return false;
       return true;
     }
 
@@ -358,10 +359,10 @@ namespace Noggit::Formats::ADT::ForeverLiquid
     {
       // Do not derive dry status from the patch rectangle. All neighboring
       // MASD samples must agree that this part of the rectangle is dry.
-      for (unsigned ny = y - 1; ny <= y + 1; ++ny)
-        for (unsigned nx = x - 1; nx <= x + 1; ++nx)
+      for (int dy = -1; dy <= 1; ++dy)
+        for (int dx = -1; dx <= 1; ++dx)
         {
-          auto const p = ((ny + 2) * 132 + nx + 2) * 8;
+          auto const p = ((int(y) + dy + 2) * 132 + int(x) + dx + 2) * 8;
           if (RetailLiquid::word(raster, p, 2) <= 0x8000u || RetailLiquid::word(raster, p + 4, 2) != 0)
             return std::nullopt;
           ceiling = std::max(ceiling, rasterSurface(RetailLiquid::word(raster, p + 6, 2)));
@@ -385,7 +386,7 @@ namespace Noggit::Formats::ADT::ForeverLiquid
   // Describes only verified terrain/liquid overlap. A caller must also
   // preserve the original liquid payloads, reject legacy MCLQ, and guard
   // uncertain tile-edge dependencies before accepting a terrain edit.
-  inline TerrainProtection footprint(Bytes const& root, Bytes const& lod)
+  inline TerrainProtection footprint(Bytes const& root, Bytes const& lod, bool includeApron = false)
   {
     auto const rootChunks = RetailLiquid::chunks(root);
     auto const lodChunks = RetailLiquid::chunks(lod);
@@ -408,27 +409,27 @@ namespace Noggit::Formats::ADT::ForeverLiquid
     if (liquid.active != lodLayers.visible)
       throw std::runtime_error("Forever MH2O and MLLD visibility differ");
     auto const used = liquid.active | liquid.attributes | lodLayers.depth;
-    if (!raster) return {detail::includePerimeter(used), {}, {}};
+    auto const shoreline = detail::includePerimeter(used);
+    if (!raster) return {shoreline, {}, {}, shoreline};
     auto const bounds = detail::readPatches(*raster, *patches, liquid);
     // Retain the original protection around true water, other patch types
     // and any part of the ocean rectangle whose dry status is uncertain.
-    auto const shoreline = detail::includePerimeter(used);
     auto const ocean_domain = detail::includePerimeter(bounds.ocean);
     auto const candidates = ocean_domain & ~detail::includePerimeter(bounds.other) & ~used;
     Footprint dryOcean;
     CeilingGrid lodClearance;
     auto const verified = bounds.ceilings.cells & ~detail::includePerimeter(bounds.unverified) & ~shoreline;
-    // The shared apron still has the original protection. This tile cannot
-    // certify the neighbors' inputs to their raster and distant meshes.
-    for (unsigned y = 2; y < side - 2; ++y)
-      for (unsigned x = 2; x < side - 2; ++x)
+    auto const inset = includeApron ? 0u : 2u;
+    for (unsigned y = inset; y < side - inset; ++y)
+      for (unsigned x = inset; x < side - inset; ++x)
       {
         auto const cell = y * side + x;
+        bool const apron = x < 2 || y < 2 || x >= side - 2 || y >= side - 2;
         if (candidates.test(cell))
         {
           if (!shoreline.test(cell) && detail::dryOceanNeighborhood(*raster, x, y))
           {
-            if (bounds.ocean.test(cell)) dryOcean.set(cell);
+            if (!apron && bounds.ocean.test(cell)) dryOcean.set(cell);
             lodClearance.include(cell, 0.f);
           }
           else if (bounds.ocean.test(cell) && shoreline.test(cell) && detail::dryOceanSample(*raster, x, y))
@@ -438,7 +439,8 @@ namespace Noggit::Formats::ADT::ForeverLiquid
           if (auto const ceiling = detail::dryPatchCeiling(*raster, x, y, bounds.ceilings.heights[cell]))
             lodClearance.include(cell, *ceiling);
       }
-    return {detail::includePerimeter(used | bounds.ocean | bounds.other) & ~dryOcean, dryOcean, std::move(lodClearance)};
+    return {detail::includePerimeter(used | bounds.ocean | bounds.other) & ~dryOcean, dryOcean,
+            std::move(lodClearance), shoreline};
   }
 
   // A strictly dry companion LOD has the empty water bounds and no liquid

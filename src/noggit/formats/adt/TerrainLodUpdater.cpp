@@ -1,6 +1,7 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
 #include <noggit/formats/adt/ForeverLiquidFootprint.hpp>
+#include <noggit/formats/adt/ForeverTerrainSeam.hpp>
 #include <noggit/formats/adt/RetailLiquidLod.hpp>
 
 #include <algorithm>
@@ -254,45 +255,106 @@ namespace Noggit::Formats::ADT
       return double(height) - ceiling > 0.001f;
     }
 
+    constexpr std::array cell_offsets{0, 1, 9, 17, 18};
+
+    auto cell_heights(Heights const& heights, int x, int y)
+    {
+      std::array<float, cell_offsets.size()> result{};
+      auto const chunk = (y / 8) * 16 + x / 8;
+      auto const vertex = (y % 8) * 17 + x % 8;
+      for (std::size_t i = 0; i < cell_offsets.size(); ++i)
+        result[i] = heights[chunk][vertex + cell_offsets[i]];
+      return result;
+    }
+
+    std::optional<Chunk> liquid_apron(Bytes const& lod)
+    {
+      auto const parts = chunks(lod, 0, lod.size());
+      auto const part = std::find_if(parts.begin(), parts.end(), [](auto const& c) { return c.name == "MASD"; });
+      if (part != parts.end()) return *part;
+      if (ForeverLiquid::hasApronRisk(lod))
+        throw std::runtime_error("A native liquid tile has no verified shared MASD apron.");
+      return std::nullopt;
+    }
+
+    void verify_dry_apron_sample(Bytes const& lod, std::optional<Chunk> const& apron, int x, int y)
+    {
+      if (!apron) return;
+      constexpr int width = 132;
+      if (x < -2 || y < -2 || x >= 130 || y >= 130 || apron->size != width * width * 8)
+        throw std::runtime_error("Cannot sample the verified native liquid apron.");
+      auto const offset = apron->offset + ((y + 2) * width + x + 2) * 8;
+      auto const distance = lod.at(offset) | (unsigned(lod.at(offset + 1)) << 8);
+      if (distance <= 0x8000u || (distance & 0x7c00u) == 0x7c00u || lod.at(offset + 4) || lod.at(offset + 5))
+        throw std::runtime_error("Terrain edit reaches a wet or unverified MASD apron sample at "
+                                 + std::to_string(x) + "," + std::to_string(y) + ".");
+    }
+
+    void verify_dry_border_cell(ForeverLiquid::TerrainProtection const& protection, int x, int y,
+                                std::array<float, 5> const& before, std::array<float, 5> const& after)
+    {
+      auto const cell = y * 128 + x;
+      bool const verified_patch = protection.lodClearance.cells.test(cell);
+      if (protection.authoredShore.test(cell) || (protection.protectedCells.test(cell) && !verified_patch))
+        throw std::runtime_error("Terrain edit intersects native liquid coverage or its shoreline buffer at shared border cell "
+                                 + std::to_string(x) + "," + std::to_string(y) + ".");
+      if (verified_patch)
+      {
+        auto const ceiling = protection.lodClearance.heights[cell];
+        if (!above_liquid(*std::min_element(before.begin(), before.end()), ceiling)
+            || !above_liquid(*std::min_element(after.begin(), after.end()), ceiling))
+          throw std::runtime_error("Terrain edit enters the verified water height of a shared border cell "
+                                   + std::to_string(x) + "," + std::to_string(y) + ".");
+      }
+    }
+
     ForeverLiquid::TerrainProtection verify_liquid_clearance(ForeverLiquid::TerrainProtection const& protection,
                                                             Heights const& before, Heights const& after,
-                                                            unsigned layout_candidates)
+                                                            unsigned layout_candidates, Bytes const& original_lod,
+                                                            bool defer_border)
     {
       ForeverLiquid::TerrainProtection lod;
-      if (protection.protectedCells.none() && protection.dryOceanCells.none()) return lod;
+      if (!defer_border && protection.protectedCells.none() && protection.dryOceanCells.none()) return lod;
+      bool apron_checked = false;
+      std::optional<Chunk> apron;
 
       for (int y = 0; y < 128; ++y)
         for (int x = 0; x < 128; ++x)
         {
-          // MASD's shared apron can depend on samples up to two cells
-          // inside a neighboring tile. We have only this tile's backing files.
+          // The local MASD check covers this tile's side. A staged save also
+          // verifies the companion's effective data before publishing.
           bool const border = x < 2 || y < 2 || x >= 126 || y >= 126;
           auto const cell = y * 128 + x;
           bool const covered = protection.protectedCells.test(cell);
           bool const dry_ocean = protection.dryOceanCells.test(cell);
           if (!border && !covered && !dry_ocean) continue;
 
-          auto const chunk = (y / 8) * 16 + x / 8;
-          auto const vertex = (y % 8) * 17 + x % 8;
-          constexpr std::array offsets{0, 1, 9, 17, 18};
-          if (std::any_of(offsets.begin(), offsets.end(), [&](int offset) {
-                return before[chunk][vertex + offset] != after[chunk][vertex + offset];
-              }))
+          auto const old_cell = cell_heights(before, x, y);
+          auto const new_cell = cell_heights(after, x, y);
+          if (old_cell != new_cell)
           {
-            if (covered)
+            if (border && defer_border)
+            {
+              verify_dry_border_cell(protection, x, y, old_cell, new_cell);
+              if (!apron_checked)
+              {
+                apron = liquid_apron(original_lod);
+                apron_checked = true;
+              }
+              verify_dry_apron_sample(original_lod, apron, x, y);
+            }
+            else if (covered)
               throw std::runtime_error("Terrain edit intersects native liquid coverage or its shoreline buffer "
                                        "at cell " + std::to_string(x) + "," + std::to_string(y)
                                        + ". Rebuilding native liquid depth or visibility is unsupported.");
-            if (border)
+            else if (border)
               throw std::runtime_error("Terrain edit reaches the shared border of a native liquid tile. "
                                        "Neighboring liquid data cannot be verified for this edit.");
             // ROOT's four triangles interpolate these five vertices. If
             // both complete surfaces stay above the flat ocean, the edit
             // cannot introduce a depth sample or move a water intersection.
-            if (!std::all_of(offsets.begin(), offsets.end(), [&](int offset) {
-                  return above_liquid(before[chunk][vertex + offset], 0.f)
-                      && above_liquid(after[chunk][vertex + offset], 0.f);
-                }))
+            else if (!above_liquid(*std::min_element(old_cell.begin(), old_cell.end()), 0.f)
+                     || !above_liquid(*std::min_element(new_cell.begin(), new_cell.end()), 0.f))
               throw std::runtime_error("Terrain edit in a dry native ocean patch reaches its liquid plane "
                                        "at cell " + std::to_string(x) + "," + std::to_string(y)
                                        + ". Rebuilding native liquid depth or visibility is unsupported.");
@@ -1420,11 +1482,102 @@ namespace Noggit::Formats::ADT
     return {neighbors.begin(), neighbors.end()};
   }
 
+  void TerrainLodUpdater::verifySharedBorder(TerrainLodBorderTile const& tile, TerrainLodBorderTile const& neighbor,
+                                           int dx, int dz)
+  {
+    if (dx < -1 || dx > 1 || dz < -1 || dz > 1 || (!dx && !dz))
+      throw std::runtime_error("Invalid Forever terrain neighbor direction.");
+    struct BorderState
+    {
+      Heights before, after;
+      ForeverLiquid::TerrainProtection liquid;
+      std::optional<Chunk> apron;
+      unsigned layouts;
+    };
+    auto decode = [](TerrainLodBorderTile const& files) {
+      auto before = read_heights(files.originalRoot);
+      auto after = read_heights(files.updatedRoot);
+      auto const lod = read_lod_samples(files.originalLod);
+      auto const updated_lod = read_lod_samples(files.updatedLod);
+      auto const inspection = inspect_reference(files.originalRoot, before, lod);
+      if (!inspection.usable)
+        throw std::runtime_error("Cannot verify the neighboring native LOD orientation. " + inspection.diagnostics);
+      if (validate_preserved_topology(files.originalRoot, files.updatedRoot))
+        throw std::runtime_error("Cannot verify a shared border with native MCLQ liquid data.");
+      auto const old_root = chunks(files.originalRoot, 0, files.originalRoot.size());
+      auto const new_root = chunks(files.updatedRoot, 0, files.updatedRoot.size());
+      unchanged_liquid(files.originalRoot, old_root, files.updatedRoot, new_root, "MH2O");
+      for (auto const name : {"MLLD", "MASD", "MALP", "MLLN", "MLLI", "MLLV"})
+        unchanged_liquid(files.originalLod, lod.chunks, files.updatedLod, updated_lod.chunks, name);
+      auto const old_header = required(lod.chunks, "MLHD"), new_header = required(updated_lod.chunks, "MLHD");
+      if (!std::equal(files.originalLod.begin() + old_header.offset + 20,
+                      files.originalLod.begin() + old_header.offset + 28,
+                      files.updatedLod.begin() + new_header.offset + 20))
+        throw std::runtime_error("Native liquid bounds changed at the shared terrain border.");
+      return BorderState{std::move(before), std::move(after),
+                        ForeverLiquid::footprint(files.originalRoot, files.originalLod, true),
+                        liquid_apron(files.originalLod), inspection.candidate_layouts};
+    };
+    auto const own = decode(tile);
+    auto const other = decode(neighbor);
+    auto verify_cell = [](BorderState const& owner, BorderState const& peer,
+                          Bytes const& owner_lod, Bytes const& peer_lod, int x, int y, int ox, int oy) {
+      verify_dry_border_cell(owner.liquid, x, y, cell_heights(owner.before, x, y), cell_heights(owner.after, x, y));
+      verify_dry_apron_sample(owner_lod, owner.apron, x, y);
+      verify_dry_apron_sample(peer_lod, peer.apron, x - ox * 128, y - oy * 128);
+    };
+    auto verify_changed_cells = [&](BorderState const& owner, BorderState const& peer,
+                                    Bytes const& owner_lod, Bytes const& peer_lod, int ox, int oy) {
+      for (int y = oy > 0 ? 126 : 0; y < (oy < 0 ? 2 : 128); ++y)
+        for (int x = ox > 0 ? 126 : 0; x < (ox < 0 ? 2 : 128); ++x)
+          if (cell_heights(owner.before, x, y) != cell_heights(owner.after, x, y))
+            verify_cell(owner, peer, owner_lod, peer_lod, x, y, ox, oy);
+    };
+    verify_changed_cells(own, other, tile.originalLod, neighbor.originalLod, dx, dz);
+    verify_changed_cells(other, own, neighbor.originalLod, tile.originalLod, -dx, -dz);
+
+    auto edge_coordinate = [](int direction, int along, bool vertex) {
+      return direction > 0 ? (vertex ? 128 : 127) : direction < 0 ? 0 : along;
+    };
+    auto check_shared_vertex = [&](int along) {
+      std::optional<float> height;
+      bool changed = false, inconsistent = false;
+      auto take_copies = [&](BorderState const& state, int x, int y) {
+        for (int cy = std::max(0, (y - 1) / 8); cy <= std::min(15, y / 8); ++cy)
+          for (int cx = std::max(0, (x - 1) / 8); cx <= std::min(15, x / 8); ++cx)
+          {
+            auto const chunk = cy * 16 + cx;
+            auto const vertex = 17 * (y - cy * 8) + x - cx * 8;
+            auto const value = state.after[chunk][vertex];
+            changed |= state.before[chunk][vertex] != value;
+            inconsistent |= height && *height != value;
+            height = value;
+          }
+      };
+      take_copies(own, edge_coordinate(dx, along, true), edge_coordinate(dz, along, true));
+      take_copies(other, edge_coordinate(-dx, along, true), edge_coordinate(-dz, along, true));
+      if (changed && inconsistent)
+        throw std::runtime_error("The shared ROOT vertex at "
+          + std::to_string(edge_coordinate(dx, along, true)) + "," + std::to_string(edge_coordinate(dz, along, true))
+          + " has different staged heights on its two sides.");
+    };
+    for (int i = 0; i <= (dx && dz ? 0 : 128); ++i) check_shared_vertex(i);
+
+    ForeverTerrainSeam::verify(tile, neighbor, dx, dz, own.layouts, other.layouts, [&](int along) {
+      verify_cell(own, other, tile.originalLod, neighbor.originalLod,
+                  edge_coordinate(dx, along, false), edge_coordinate(dz, along, false), dx, dz);
+      verify_cell(other, own, neighbor.originalLod, tile.originalLod,
+                  edge_coordinate(-dx, along, false), edge_coordinate(-dz, along, false), -dx, -dz);
+    });
+  }
+
   std::vector<std::uint8_t> TerrainLodUpdater::update(
     Bytes const& reference_root, Bytes const& original_lod, Bytes const& updated_root,
-    std::string* diagnostics, bool force_refinement, bool preserve_native_samples)
+    std::string* diagnostics, bool force_refinement, bool preserve_native_samples, bool defer_shared_border_validation,
+    std::vector<std::array<int, 2>>* changed_lod_borders)
   {
     if (diagnostics) diagnostics->clear();
+    if (changed_lod_borders) changed_lod_borders->clear();
     auto const samples = read_lod_samples(original_lod);
     auto const count = samples.values.size();
     auto before = read_heights(reference_root);
@@ -1483,8 +1636,8 @@ namespace Noggit::Formats::ADT
       if (before == after) return result;
       if (has_legacy_liquid)
         throw std::runtime_error("Terrain edits on this tile require an unverified native MCLQ liquid update.");
-      protected_liquid = verify_liquid_clearance(ForeverLiquid::footprint(reference_root, original_lod),
-                                                before, after, inspection.candidate_layouts);
+      protected_liquid = verify_liquid_clearance(ForeverLiquid::footprint(reference_root, original_lod, defer_shared_border_validation),
+                                                before, after, inspection.candidate_layouts, original_lod, defer_shared_border_validation);
 
       sample_deltas.resize(grid_count);
       std::size_t edited_samples = 0;
@@ -1560,7 +1713,12 @@ namespace Noggit::Formats::ADT
     if (diagnostics && cut) *diagnostics += "; cut hole triangles=" + std::to_string(cut);
     if (diagnostics && (shape_changed || force_refinement))
       *diagnostics += "; height refinement added triangles=" + std::to_string(refined);
-    if (preserve_native_samples) return result;
+    if (preserve_native_samples)
+    {
+      if (changed_lod_borders)
+        *changed_lod_borders = ForeverTerrainSeam::changed_directions(original_lod, result, inspection.candidate_layouts);
+      return result;
+    }
     auto const liquid = RetailLiquid::mh2o(updated_root);
     (void)RetailLiquid::read(liquid);
     // Liquid LOD is rebuilt from the current MH2O even if it is unchanged.

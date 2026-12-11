@@ -1,0 +1,8 @@
+Forever terrain edit snapshot v1
+baseline ae96c27dafe75587 3605e0dacbbe5344
+root 15 14 93 c05e3970 c05d6d60
+root 15 14 110 c05fb6a8 c05d5d60
+end
+# Transcribed from the user's Windows diagnostic for Azeroth 31,26.
+# The original ROOT and LOD from that edited project are pending.
+# The stock Forever 71037 archives do not match these fingerprints.

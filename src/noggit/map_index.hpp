@@ -227,7 +227,7 @@ public:
 
 private:
   uid_fix_status reviewAndFixUIDs(World*, bool projectOnly);
-  bool saveForeverLoadedTiles(World*, derived_save_policy);
+  bool saveForeverLoadedTiles(World*, derived_save_policy, MapTile* only_tile = nullptr);
   bool canSaveForeverCoverage(World*);
   std::string _last_save_failure;
 	void ensureModernWdtInProject();

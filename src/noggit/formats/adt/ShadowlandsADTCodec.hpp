@@ -78,6 +78,7 @@ namespace Noggit::Formats::ADT
   struct ForeverSaveBatch
   {
     ForeverExportFiles files;
+    std::vector<std::function<void(ForeverExportFiles const&)>> validateTerrainBorders;
   };
 
   struct ForeverSaveOptions
@@ -90,6 +91,7 @@ namespace Noggit::Formats::ADT
     using HorizonFiles = ForeverExportFiles;
     std::function<HorizonFiles(std::vector<std::uint8_t> const&,
                                std::vector<std::uint8_t> const&, bool, bool)> prepare_horizon;
+    std::function<void(ForeverExportFiles const&, std::vector<std::array<int, 2>> const&)> validate_terrain_borders;
     ForeverSaveBatch* batch = nullptr;
   };
 

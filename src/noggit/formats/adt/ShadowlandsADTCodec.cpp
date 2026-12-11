@@ -2520,6 +2520,7 @@ namespace Noggit::Formats::ADT
         std::tie(heights, holes) = forever_geometry_changes(original_root, root, options.chunks);
 
       ForeverSaveOptions::HorizonFiles parts;
+      std::vector<std::array<int, 2>> border_directions;
       if (heights || holes)
       {
         if (original_lod.empty() || !options.prepare_horizon)
@@ -2527,7 +2528,15 @@ namespace Noggit::Formats::ADT
         std::string lod_diagnostics;
         try
         {
-          lod = TerrainLodUpdater::update(original_root, original_lod, root, &lod_diagnostics, false, true);
+          bool const validate_borders = heights && options.batch && options.validate_terrain_borders;
+          if (validate_borders)
+            border_directions = TerrainLodUpdater::changedApronNeighbors(original_root, root);
+          std::vector<std::array<int, 2>> lod_borders;
+          lod = TerrainLodUpdater::update(original_root, original_lod, root, &lod_diagnostics, false, true,
+                                          !border_directions.empty(), validate_borders ? &lod_borders : nullptr);
+          border_directions.insert(border_directions.end(), lod_borders.begin(), lod_borders.end());
+          std::sort(border_directions.begin(), border_directions.end());
+          border_directions.erase(std::unique(border_directions.begin(), border_directions.end()), border_directions.end());
         }
         catch (std::runtime_error const&)
         {
@@ -2536,7 +2545,8 @@ namespace Noggit::Formats::ADT
           throw;
         }
         parts = options.prepare_horizon(original_root, root, heights, holes);
-        Log << "[Terrain LOD] Validated " << backing.source.paths[part_index(ShadowlandsADTPart::Root)]
+        Log << "[Terrain LOD] " << (border_directions.empty() ? "Validated " : "Locally validated ")
+            << backing.source.paths[part_index(ShadowlandsADTPart::Root)]
             << ". " << lod_diagnostics << std::endl;
       }
       auto stage = [&](ShadowlandsADTPart part, Bytes& bytes)
@@ -2552,6 +2562,11 @@ namespace Noggit::Formats::ADT
       stage(ShadowlandsADTPart::Lod, lod);
       if (options.batch)
       {
+        if (!border_directions.empty())
+          options.batch->validateTerrainBorders.emplace_back(
+            [validate = options.validate_terrain_borders, directions = std::move(border_directions)](auto const& files) {
+              validate(files, directions);
+            });
         for (auto& [path, bytes] : parts)
         {
           auto& files = options.batch->files;
@@ -2570,6 +2585,7 @@ namespace Noggit::Formats::ADT
 
   void ShadowlandsADTCodec::commitForeverSaveBatch(ForeverSaveBatch const& batch)
   {
+    for (auto const& validate : batch.validateTerrainBorders) validate(batch.files);
     save_parts(batch.files);
   }
 

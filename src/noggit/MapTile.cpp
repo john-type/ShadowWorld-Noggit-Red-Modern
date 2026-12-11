@@ -5,7 +5,6 @@
 #include <noggit/Log.h>
 #include <noggit/MapChunk.h>
 #include <noggit/MapTile.h>
-#include <noggit/formats/adt/ForeverLiquidFootprint.hpp>
 #include <noggit/formats/adt/ShadowlandsADTCodec.hpp>
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
 #include <noggit/DerivedMapState.hpp>
@@ -29,6 +28,7 @@
 
 #include <QtCore/QSettings>
 
+#include <algorithm>
 #include <cassert>
 #include <limits>
 #include <map>
@@ -37,6 +37,70 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace
+{
+  void validate_forever_terrain_borders(World const& world, TileIndex const& tile,
+    BlizzardArchive::ClientData* client, Noggit::Formats::ADT::ForeverExportFiles const& files,
+    std::vector<std::array<int, 2>> const& directions)
+  {
+    using namespace Noggit::Formats::ADT;
+    using Bytes = std::vector<std::uint8_t>;
+    auto const path = [&](int x, int z, char const* suffix) {
+      auto const& map = world.basename;
+      return BlizzardArchive::ClientData::normalizeFilenameInternal("world/maps/" + map + "/" + map + "_"
+        + std::to_string(x) + "_" + std::to_string(z) + suffix);
+    };
+    auto const load = [&](std::string const& filename) -> Bytes {
+      BlizzardArchive::ClientFile file(BlizzardArchive::Listfile::FileKey(filename), client);
+      if (file.isEof() || !file.getSize() || !file.getBuffer())
+        throw std::runtime_error("Missing native terrain asset " + filename + ".");
+      auto const* begin = reinterpret_cast<std::uint8_t const*>(file.getBuffer());
+      return {begin, begin + file.getSize()};
+    };
+    auto const staged = [&](std::string const& filename) -> Bytes const* {
+      auto const it = std::find_if(files.begin(), files.end(), [&](auto const& file) {
+        return BlizzardArchive::ClientData::normalizeFilenameInternal(file.first) == filename;
+      });
+      return it == files.end() ? nullptr : &it->second;
+    };
+
+    auto const x = static_cast<int>(tile.x), z = static_cast<int>(tile.z);
+    auto const here = world.basename + " tile " + std::to_string(x) + "," + std::to_string(z);
+    auto const root_path = path(x, z, ".adt"), lod_path = path(x, z, "_lod.adt");
+    auto const* root_new = staged(root_path);
+    auto const* lod_new = staged(lod_path);
+    if (!root_new)
+      throw std::runtime_error(here + ". Missing staged ROOT for the terrain border check.");
+    auto const root = load(root_path), lod = load(lod_path);
+    TerrainLodBorderTile const current{root, lod, *root_new, lod_new ? *lod_new : lod};
+    for (auto const& [dx, dz] : directions)
+    {
+      auto const nx = x + dx, nz = z + dz;
+      if (nx < 0 || nx >= 64 || nz < 0 || nz >= 64) continue;
+      auto const neighbor = TileIndex(nx, nz);
+      if (!world.mapIndex.hasTile(neighbor)) continue;
+      auto const there = std::to_string(nx) + "," + std::to_string(nz);
+      auto const neighbor_root_path = path(nx, nz, ".adt"), neighbor_lod_path = path(nx, nz, "_lod.adt");
+      auto const* neighbor_root_new = staged(neighbor_root_path);
+      auto const* neighbor_lod_new = staged(neighbor_lod_path);
+      try
+      {
+        auto const neighbor_root = load(neighbor_root_path), neighbor_lod = load(neighbor_lod_path);
+        TerrainLodBorderTile const companion{neighbor_root, neighbor_lod,
+          neighbor_root_new ? *neighbor_root_new : neighbor_root, neighbor_lod_new ? *neighbor_lod_new : neighbor_lod};
+        TerrainLodUpdater::verifySharedBorder(current, companion, dx, dz);
+      }
+      catch (std::exception const& error)
+      {
+        auto reason = here + ". Cannot verify the terrain border shared with tile " + there + ". " + error.what();
+        if (!neighbor_root_new && world.mapIndex.has_unsaved_changes(neighbor))
+          reason += " Use Save Changed or Save All to include both edited tiles.";
+        throw std::runtime_error(reason);
+      }
+    }
+  }
+}
 
 
 MapTile::MapTile( int pX
@@ -642,6 +706,16 @@ bool MapTile::saveTile(World* world, derived_save_policy derived,
 
   try
   {
+    if (!batch && Noggit::Application::NoggitApplication::instance()->clientData()->version()
+        == BlizzardArchive::ClientVersion::FOREVER)
+    {
+      Noggit::Formats::ADT::ForeverSaveBatch local_batch;
+      if (!save(world, use_mclq, derived, &local_batch)) return false;
+      if (!local_batch.files.empty() || !local_batch.validateTerrainBorders.empty())
+        Noggit::Formats::ADT::ShadowlandsADTCodec::commitForeverSaveBatch(local_batch);
+      completeForeverSave();
+      return true;
+    }
     return save(world, use_mclq, derived, batch);
   }
   catch (std::exception const& error)
@@ -747,42 +821,13 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
     forever_save.object_uids = _forever_object_edits;
     if (!validateForeverObjectEdits(world)) return false;
     forever_save.batch = batch;
-    forever_save.prepare_horizon = [this, world, batch, client_data](auto const& original, auto const& updated,
-                                                                     bool heights, bool holes)
+    forever_save.validate_terrain_borders = [this, world, client_data](auto const& files, auto const& directions)
     {
-      if (heights)
-      {
-        using namespace Noggit::Formats::ADT;
-        for (auto const& [dx, dz] : TerrainLodUpdater::changedApronNeighbors(original, updated))
-        {
-          auto const x = static_cast<int>(index.x) + dx;
-          auto const z = static_cast<int>(index.z) + dz;
-          if (x < 0 || x >= 64 || z < 0 || z >= 64 || !world->mapIndex.hasTile(TileIndex(x, z)))
-            continue;
-
-          auto const coordinates = std::to_string(x) + "," + std::to_string(z);
-          auto const& map = world->basename;
-          auto const path = "world/maps/" + map + "/" + map + "_" + std::to_string(x) + "_"
-            + std::to_string(z) + "_lod.adt";
-          bool wet;
-          try
-          {
-            BlizzardArchive::ClientFile neighbor(BlizzardArchive::Listfile::FileKey(path), client_data);
-            if (neighbor.isEof() || !neighbor.getSize())
-              throw std::runtime_error("Missing native terrain LOD");
-            auto const* begin = reinterpret_cast<std::uint8_t const*>(neighbor.getBuffer());
-            wet = ForeverLiquid::hasApronRisk({begin, begin + neighbor.getSize()});
-          }
-          catch (std::exception const& error)
-          {
-            throw std::runtime_error("Cannot verify the native liquid border of neighboring Forever tile "
-                                     + coordinates + ": " + error.what());
-          }
-          if (wet)
-            throw std::runtime_error("Terrain height edit reaches the shared liquid border of neighboring Forever tile "
-                                     + coordinates + ".");
-        }
-      }
+      validate_forever_terrain_borders(*world, index, client_data, files, directions);
+    };
+    forever_save.prepare_horizon = [this, world, batch](auto const& original, auto const& updated,
+                                                        bool heights, bool holes)
+    {
       return world->horizon.prepareForeverSave(index, original, updated, heights, holes,
                                                 batch ? &batch->files : nullptr);
     };
@@ -1215,8 +1260,6 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
       bool const lod_updated = Noggit::Formats::ADT::ShadowlandsADTCodec::saveFromLegacy(*modern_backing, serialized,
         client_data->version() == BlizzardArchive::ClientVersion::RETAIL ? &wmo_sources : nullptr,
         derived, is_forever ? &forever_save : nullptr);
-      if (is_forever && !batch)
-        completeForeverSave();
       if (client_data->version() == BlizzardArchive::ClientVersion::RETAIL)
       {
         // Advance only after the complete split ADT was saved successfully;

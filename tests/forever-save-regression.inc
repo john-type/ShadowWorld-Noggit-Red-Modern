@@ -525,6 +525,166 @@ namespace
     return result;
   }
 
+  void checkSharedVertexSave(std::filesystem::path const& directory)
+  {
+    constexpr auto root = ShadowlandsADTPart::Root;
+    constexpr auto lod = ShadowlandsADTPart::Lod;
+    constexpr unsigned border_row = 88;
+    constexpr float original_height = std::bit_cast<float>(0x41ecaa27u);
+    constexpr float first_height = std::bit_cast<float>(0x41edaa28u);
+    constexpr float second_height = std::bit_cast<float>(0x41ebaa26u);
+    std::array tiles{nativeFixture(directory, "azeroth_31_26.adt"),
+                     nativeFixture(directory, "azeroth_32_26.adt")};
+
+    auto stagedPart = [](ForeverExportFiles const& files, ShadowlandsADTBackingStore const& tile,
+                         ShadowlandsADTPart part) -> Bytes const& {
+      auto const& path = tile.source.paths[part_index(part)];
+      auto const found = std::ranges::find(files, path, &ForeverExportFiles::value_type::first);
+      return found == files.end() ? tile.part(part).bytes : found->second;
+    };
+    auto optionsFor = [&](unsigned side, ForeverSaveBatch& batch, HeightFixtureEdit const& edit) {
+      ForeverSaveOptions options;
+      options.batch = &batch;
+      edit.applyTo(options);
+      options.prepare_horizon = [&](Bytes const&, Bytes const&, bool heights, bool holes) {
+        check(heights && !holes, "A shared height update scheduled unrelated horizon changes");
+        return ForeverExportFiles{{"azeroth.wdl", {18}}};
+      };
+      options.validate_terrain_borders = [&, side](ForeverExportFiles const& files, auto const& directions) {
+        auto const neighbor = 1 - side;
+        auto const dx = side == 0 ? 1 : -1;
+        check(directions == std::vector<std::array<int, 2>>{{dx, 0}},
+              "A changed boundary vertex did not schedule its adjacent tile");
+        auto border = [&](unsigned tile) {
+          auto const& backing = tiles[tile];
+          return TerrainLodBorderTile{backing.part(root).bytes, backing.part(lod).bytes,
+                                      stagedPart(files, backing, root), stagedPart(files, backing, lod)};
+        };
+        TerrainLodUpdater::verifySharedBorder(border(side), border(neighbor), dx, 0);
+      };
+      return options;
+    };
+    auto sharedEdit = [&](unsigned side, unsigned row, auto height) {
+      return canonicalHeightEdit(tiles[side].part(root).bytes, [=](unsigned, unsigned, float x, float y, float before) {
+        return x == (side == 0 ? 128.f : 0.f) && y == row ? height(before) : before;
+      });
+    };
+    auto checkFailedCommit = [](ForeverSaveBatch const& batch) {
+      published.clear();
+      try
+      {
+        ShadowlandsADTCodec::commitForeverSaveBatch(batch);
+      }
+      catch (std::runtime_error const& error)
+      {
+        check(std::string_view{error.what()}.find("shared ROOT vertex") != std::string_view::npos, error.what());
+        check(published.empty(), "A mismatched pair published part of the terrain batch");
+        return;
+      }
+      throw std::runtime_error("An inconsistent authored shared vertex escaped batch validation");
+    };
+
+    // Independent edit at the same grid crossing on the authenticated stock tiles.
+    // The four native corners use different height bases. The east chunk's
+    // canonical save additionally rebases its samples onto edited vertex zero.
+    for (unsigned side : {0u, 1u})
+    {
+      auto const& original = tiles[side].part(root).bytes;
+      // At this much lower target the native bases cannot represent the shared
+      // absolute value. Exercise ROOT encoding by itself to isolate that rebase.
+      auto const fallback = sharedEdit(side, border_row, [](float) { return 0.18188782036304474f; });
+      auto const encoded = rewrite_mcnks(original, fallback.canonical, true, &fallback.chunks,
+                                         nullptr, nullptr, nullptr, &fallback.heights);
+      auto const cells = mcnks(encoded);
+      for (unsigned chunk = 0; chunk < fallback.heights.size(); ++chunk)
+        if (!fallback.heights[chunk].empty())
+          check(sameHeightBits(heightSamples(cells[chunk]).base, -0.0f),
+                "The native seam fixture did not exercise exact height encoding with a new base");
+      checkSavedHeights(original, encoded, fallback.heights);
+      check(TerrainLodUpdater::inspectReference(original, tiles[side].part(lod).bytes).unique_layout
+            == TerrainLodLayout::YOuterZeroCorner, "The stock seam fixture has an unexpected LOD orientation");
+    }
+    auto previous = original_height;
+    for (auto target : {first_height, second_height})
+    {
+      ForeverSaveBatch batch;
+      batch.files = {{"already-staged.adt", {7, 42}}};
+      auto const earlier_tile = batch.files.front();
+      published.clear();
+      auto const setTarget = [target](float) { return target; };
+      for (unsigned side : {0u, 1u})
+      {
+        auto const edit = sharedEdit(side, border_row, setTarget);
+        check(edit.changed_samples == 2, "Expected two copies of the authored vertex in each tile");
+        for (auto const& chunk : edit.heights)
+          for (auto const& sample : chunk)
+            check(sameHeightBits(sample.before, previous) && sameHeightBits(sample.after, target),
+                  "A repeated edit did not use each copy's exact saved baseline");
+        if (side == 1)
+        {
+          constexpr unsigned chunk = 11 * 16;
+          auto const native = heightSamples(mcnks(tiles[side].part(root).bytes)[chunk]);
+          auto const canonical = heightSamples(mcnks(edit.canonical)[chunk]);
+          check(!sameHeightBits(native.base, canonical.base) && sameHeightBits(canonical.base, target),
+                "The right-hand chunk did not exercise the canonical height rebase");
+        }
+        check(saveNative(tiles[side], edit.canonical, optionsFor(side, batch, edit)) && published.empty(),
+              "A shared vertex must stage its terrain LOD before publication");
+        if (target == first_height && side == 0)
+        {
+          checkFailedCommit(batch); // The neighbor has not been staged yet.
+          auto mismatch = batch;
+          auto const inconsistent = sharedEdit(1, border_row, [target](float) {
+            return std::nextafter(target, std::numeric_limits<float>::infinity());
+          });
+          check(saveNative(tiles[1], inconsistent.canonical, optionsFor(1, mismatch, inconsistent)),
+                "The one-ULP mismatch should be caught by the paired, not local, validation");
+          checkFailedCommit(mismatch);
+        }
+        auto const& backing = tiles[side];
+        auto const& stage_root = stagedPart(batch.files, backing, root);
+        auto const& stage_lod = stagedPart(batch.files, backing, lod);
+        checkSavedHeights(backing.part(root).bytes, stage_root, edit.heights);
+        check(nonTerrainLod(stage_lod) == nonTerrainLod(backing.part(lod).bytes),
+              "An authored shared vertex changed native liquid or other unrelated LOD data");
+        auto const chunks = Terrain::parse(stage_lod);
+        auto const* samples = Terrain::find(chunks, Terrain::tag("MLVH"));
+        auto const offset = (border_row * 129 + (side == 0 ? 128 : 0)) * sizeof(float);
+        float staged_height;
+        check(samples && samples->body.size() >= offset + sizeof(staged_height), "Missing native LOD edge sample");
+        std::memcpy(&staged_height, samples->body.data() + offset, sizeof(staged_height));
+        check(sameHeightBits(staged_height, target), "The native LOD did not retain the exact authored edge height");
+      }
+      check(batch.files.size() == 6 && batch.files.front() == earlier_tile
+            && batch.validateTerrainBorders.size() == 2, "The two shared-vertex edits staged unrelated paths");
+
+      auto const valid_files = batch.files;
+      auto const wet = sharedEdit(0, 26, [](float before) { return before + 0.125f; });
+      expectFailure(tiles[0], wet.canonical, optionsFor(0, batch, wet),
+                    "Terrain edit intersects native liquid coverage or its shoreline buffer");
+      check(batch.files == valid_files && batch.validateTerrainBorders.size() == 2,
+            "A rejected wet-edge edit changed the already staged pair");
+      ShadowlandsADTCodec::commitForeverSaveBatch(batch);
+      check(published == valid_files, "The validated pair did not publish the staged files exactly");
+
+      ForeverSaveBatch reopened;
+      published.clear();
+      for (unsigned side : {0u, 1u})
+      {
+        auto& backing = tiles[side];
+        backing.part(root).bytes = stagedPart(batch.files, backing, root);
+        backing.part(lod).bytes = stagedPart(batch.files, backing, lod);
+        auto const no_change = sharedEdit(side, border_row, setTarget);
+        check(no_change.changed_samples == 0
+              && !saveNative(backing, no_change.canonical, optionsFor(side, reopened, no_change)),
+              "Reopening the synchronized native files drifted or rewrote an unchanged shared vertex");
+      }
+      check(reopened.files.empty() && reopened.validateTerrainBorders.empty() && published.empty(),
+            "A no-change save after reopening scheduled output");
+      previous = target;
+    }
+  }
+
   void checkHeightBatch(ShadowlandsADTBackingStore const& backing, HeightFixtureEdit const& valid,
                         HeightBrush wet, std::optional<HeightBrush> flooded = {},
                         std::optional<HeightBrush> coarse = {}, std::optional<HeightBrush> second_stroke = {})
@@ -814,6 +974,12 @@ int verifyNativeSave(int count, char** args)
 {
   try
   {
+    if (count == 3 && std::string_view{args[1]} == "--paired-seam")
+    {
+      checkSharedVertexSave(args[2]);
+      std::cout << "Shared vertex passed Forever split-save integration on exact 71037 stock assets\n";
+      return 0;
+    }
     if ((count >= 3 && count <= 5) && std::string_view{args[1]} == "--forever-wet")
     {
       auto const& fixture = Noggit::Tests::wetTileFixture(count >= 4 ? args[3] : "31_27");
@@ -828,7 +994,7 @@ int verifyNativeSave(int count, char** args)
       std::cout << "Forever wet tile save integration passed on exact 71037 assets for Azeroth " << fixture.displayName() << '\n';
       return 0;
     }
-    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or "
+    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or forever_save --paired-seam directory or "
                       "forever_save --forever-wet directory [31_26|31_27|31_30|32_26|33_49] [32_26-snapshot]");
     checkNativeSave(nativeFixture({}), false);
     if (count == 2)

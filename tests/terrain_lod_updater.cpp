@@ -164,6 +164,36 @@ namespace
                                 input + "root 2 4 27 00000000 7fc00000\nend\n"})
       rejects([&] { std::istringstream stream(invalid); (void)Diagnostic::replay(original, native_lod, stream); });
     rejects([&] { std::istringstream stream(capture); (void)Diagnostic::replay(original, lod(false), stream); });
+
+    // A failed batch can involve an unchanged companion. Its replay still
+    // has to authenticate both original files and contain a complete record.
+    auto const empty_capture = Diagnostic::snapshot(original, native_lod, original, true);
+    std::istringstream unchanged(empty_capture);
+    require(Diagnostic::replay(original, native_lod, unchanged, true) == original,
+            "An unchanged border companion cannot be replayed.");
+    rejects([&] { std::istringstream stream(empty_capture); (void)Diagnostic::replay(original, native_lod, stream); });
+
+    auto divergent = original;
+    constexpr auto west_chunk = 10 * 16 + 15;
+    constexpr auto target = 92 + west_chunk * 724 + 128 + 8 + 144 * 4;
+    putf(divergent, target, 0.5f);
+    auto const entries = std::array{
+      Diagnostic::BorderTile{"west", original, native_lod, divergent, native_lod},
+      Diagnostic::BorderTile{"east", original, native_lod, original, native_lod}
+    };
+    auto const report = Diagnostic::borderReport(entries, 1, 0, "Disagreement",
+      [](unsigned tile, unsigned chunk, unsigned vertex) -> std::optional<std::array<float, 2>> {
+        if (tile == 0 && chunk == west_chunk && vertex == 144) return std::array{0.f, 1.f};
+        return std::nullopt;
+      });
+    require(report.find("Disagreement\ndirection 1 0") != std::string::npos
+         && report.find("baseline " + Diagnostic::checksum(original) + ' ' + Diagnostic::checksum(native_lod)) != std::string::npos
+         && report.find("shared ROOT 128,88 / 0,88 staged span=0.5 yards") != std::string::npos
+         && report.find("tile 0 chunk 15,10 sample 144 original=0/00000000 saved=0/00000000 editor=1/3f800000 staged=0.5/3f000000") != std::string::npos
+         && report.find("tile 0 chunk 15,11 sample 8 original=") != std::string::npos
+         && report.find("tile 1 chunk 0,10 sample 136 original=") != std::string::npos
+         && report.find("tile 1 chunk 0,11 sample 0 original=") != std::string::npos,
+            "The seam diagnostic lost staged or editor heights, duplicate copies, fingerprints, or the exact discrepancy.");
   }
   void reference_tests()
   {
@@ -1842,6 +1872,37 @@ int main(int argc, char** argv)
 {
   try
   {
+    if (argc > 1 && std::string_view{argv[1]} == "--replay-border")
+    {
+      require(argc == 10,
+        "Usage: terrain_lod_updater --replay-border ROOT LOD SNAPSHOT NEIGHBOR_ROOT NEIGHBOR_LOD NEIGHBOR_SNAPSHOT DX DZ");
+      auto direction = [](std::string_view text) {
+        if (text == "-1") return -1;
+        if (text == "0") return 0;
+        if (text == "1") return 1;
+        throw std::runtime_error("Expected a border direction component of -1, 0, or 1.");
+      };
+      int const dx = direction(argv[8]), dz = direction(argv[9]);
+      auto const original = read(argv[2]), lod = read(argv[3]);
+      auto const peer = read(argv[5]), peer_lod = read(argv[6]);
+      namespace Diagnostic = Noggit::Formats::ADT::ForeverTerrainDiagnostic;
+      auto const reconstruct = [](Bytes const& root, Bytes const& native_lod, char const* filename) {
+        std::ifstream stream(filename);
+        require(bool(stream), "Cannot open the paired terrain snapshot.");
+        auto edited = Diagnostic::replay(root, native_lod, stream, true);
+        bool const check_border = !TerrainLodUpdater::changedApronNeighbors(root, edited).empty();
+        auto built = TerrainLodUpdater::update(root, native_lod, edited, nullptr, false, true, check_border);
+        return std::pair{std::move(edited), std::move(built)};
+      };
+      auto const [edited, edited_lod] = reconstruct(original, lod, argv[4]);
+      auto const [peer_edited, peer_edited_lod] = reconstruct(peer, peer_lod, argv[7]);
+      std::cout << "Rebuilt LOD fingerprints " << Diagnostic::checksum(edited_lod)
+                << ' ' << Diagnostic::checksum(peer_edited_lod) << '\n';
+      TerrainLodUpdater::verifySharedBorder({original, lod, edited, edited_lod},
+                                           {peer, peer_lod, peer_edited, peer_edited_lod}, dx, dz);
+      std::cout << "PASS: the captured edit satisfies Forever terrain border validation.\n";
+      return 0;
+    }
     if (argc > 1 && std::string_view{argv[1]} == "--replay-snapshot")
     {
       require(argc == 5, "Usage: terrain_lod_updater --replay-snapshot ROOT LOD SNAPSHOT");

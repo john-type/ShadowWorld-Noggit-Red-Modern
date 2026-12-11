@@ -22,6 +22,7 @@
 #include <noggit/World.h>
 #include <util/sExtendableArray.hpp>
 
+#include <cmath>
 #include <limits>
 #include <map>
 #include <cstring>
@@ -798,13 +799,16 @@ glm::vec3 MapChunk::getNeighborVertex(int i, unsigned dir)
   {
     mt->getVertexInternal(vertex_x, vertex_z, &result);
   }
-  else if (mt->_world->mapIndex.tileLoaded(tile))
-  {
-    mt->_world->mapIndex.getTile(tile)->getVertexInternal(vertex_x, vertex_z, &result);
-  }
   else
   {
-    result = {vertex_x, mVertices[i].y,  vertex_z};
+    auto const& map = mt->_world->mapIndex;
+    auto* neighbor = map.tileLoaded(tile) ? map.getTile(tile) : nullptr;
+    // A failed Forever companion can report finished loading with missing
+    // chunks. Treat it as unavailable when refreshing the normal halo.
+    if (neighbor && (!_saved_heights || !neighbor->loading_failed()))
+      neighbor->getVertexInternal(vertex_x, vertex_z, &result);
+    else
+      result = {vertex_x, mVertices[i].y, vertex_z};
   }
 
   return result;
@@ -1152,153 +1156,94 @@ glm::vec3 MapChunk::pickMCCV(glm::vec3 const& pos)
 
 }
 
-bool MapChunk::flattenTerrain ( glm::vec3 const& pos
-                              , float remain
-                              , float radius
-                              , int BrushType
-                              , flatten_mode const& mode
-                              , glm::vec3 const& origin
-                              , math::degrees angle
-                              , math::degrees orientation
-                              )
+bool MapChunk::flattenTerrain(glm::vec3 const& pos, float remain, float radius, int brushType,
+                              flatten_mode const& mode, glm::vec3 const& origin,
+                              math::degrees angle, math::degrees orientation)
 {
-  bool changed (false);
-
-  for (int i(0); i < mapbufsize; ++i)
-  {
-	  float const dist(misc::dist(mVertices[i], pos));
-
-	  if (dist >= radius)
-	  {
-		  continue;
-	  }
-
-	  float const ah(origin.y
-		  + ((mVertices[i].x - origin.x) * glm::cos(math::radians(orientation)._)
-			  + (mVertices[i].z - origin.z) * glm::sin(math::radians(orientation)._)
-			  ) * glm::tan(math::radians(angle)._)
-	  );
-
-	  if ((!mode.lower && ah < mVertices[i].y)
-		  || (!mode.raise && ah > mVertices[i].y)
-		  )
-	  {
-		  continue;
-	  }
-
-	  if (BrushType == eFlattenType_Origin)
-	  {
-		  mVertices[i].y = origin.y;
-		  changed = true;
-		  continue;
-	  }
-
-    mVertices[i].y = glm::mix
-      ( 
-        mVertices[i].y
-      , ah
-      , BrushType == eFlattenType_Flat ? remain
-      : BrushType == eFlattenType_Linear ? remain * (1.f - dist / radius)
-      : BrushType == eFlattenType_Smooth ? pow (remain, 1.f + dist / radius)
-      : throw std::logic_error ("bad brush type")
-
-      );
-
-    changed = true;
-  }
-
-  if (changed)
-  {
-    registerChunkUpdate(ChunkUpdateFlags::VERTEX);
-  }
-
+  bool changed = false;
+  for (auto& vertex : mVertices)
+    if (auto const height = flattenHeightAt(vertex, pos, remain, radius, brushType, mode, origin, angle, orientation))
+    {
+      vertex.y = *height;
+      changed = true;
+    }
+  if (changed) registerChunkUpdate(ChunkUpdateFlags::VERTEX);
   return changed;
 }
 
-bool MapChunk::blurTerrain ( glm::vec3 const& pos
-                           , float remain
-                           , float radius
-                           , int BrushType
-                           , flatten_mode const& mode
-                           /*, std::function<std::optional<float>(float, float)> height*/
-                           )
+std::optional<float> MapChunk::flattenHeightAt(glm::vec3 const& vertex, glm::vec3 const& pos, float remain,
+  float radius, int brushType, flatten_mode const& mode, glm::vec3 const& origin,
+  math::degrees angle, math::degrees orientation)
+{
+  float const distance = misc::dist(vertex, pos);
+  if (distance >= radius) return std::nullopt;
+
+  float const target = origin.y
+    + ((vertex.x - origin.x) * glm::cos(math::radians(orientation)._)
+      + (vertex.z - origin.z) * glm::sin(math::radians(orientation)._))
+      * glm::tan(math::radians(angle)._);
+  if ((!mode.lower && target < vertex.y) || (!mode.raise && target > vertex.y)) return std::nullopt;
+  if (brushType == eFlattenType_Origin) return origin.y;
+
+  return glm::mix(vertex.y, target,
+    brushType == eFlattenType_Flat ? remain
+    : brushType == eFlattenType_Linear ? remain * (1.f - distance / radius)
+    : brushType == eFlattenType_Smooth ? pow(remain, 1.f + distance / radius)
+    : throw std::logic_error("bad brush type"));
+}
+
+bool MapChunk::blurTerrain(glm::vec3 const& pos, float remain, float radius, int brushType, flatten_mode const& mode)
 {
   bool changed = false;
-
-  if (BrushType == eFlattenType_Origin)
-  {
-    return false;
-  }
-
-  for (int i (0); i < mapbufsize; ++i)
-  {
-    float const dist = misc::dist(mVertices[i], pos);
-
-    if (dist >= radius)
+  for (auto& vertex : mVertices)
+    if (auto const height = blurHeightAt(vertex, pos, remain, radius, brushType, mode, *mt->getWorld(), bool(_saved_heights)))
     {
-      continue;
+      vertex.y = *height;
+      changed = true;
     }
+  if (changed) registerChunkUpdate(ChunkUpdateFlags::VERTEX);
+  return changed;
+}
 
-    int Rad = (int)(radius / UNITSIZE);
-    float TotalHeight = 0;
-    float TotalWeight = 0;
-    for (int j = -Rad * 2; j <= Rad * 2; ++j)
+std::optional<float> MapChunk::blurHeightAt(glm::vec3 const& vertex, glm::vec3 const& pos, float remain,
+  float radius, int brushType, flatten_mode const& mode, World const& world, bool require_finite)
+{
+  if (brushType == eFlattenType_Origin) return std::nullopt;
+  float const distance = misc::dist(vertex, pos);
+  if (distance >= radius) return std::nullopt;
+
+  int const steps = static_cast<int>(radius / UNITSIZE);
+  float total_height = 0.f;
+  float total_weight = 0.f;
+  for (int row = -steps * 2; row <= steps * 2; ++row)
+  {
+    float const z = pos.z + row * UNITSIZE / 2;
+    for (int col = -steps; col <= steps; ++col)
     {
-      float tz = pos.z + j * UNITSIZE / 2;
-      for (int k = -Rad; k <= Rad; ++k)
+      float const x = pos.x + col * UNITSIZE + (row % 2) * UNITSIZE / 2.f;
+      float const sample_distance = misc::dist(x, z, vertex.x, vertex.z);
+      if (sample_distance > radius) continue;
+
+      glm::vec3 sample;
+      if (world.GetVertex(x, z, &sample))
       {
-        float const tx = pos.x + k*UNITSIZE + (j % 2) * UNITSIZE / 2.0f;
-        float const dist2 = misc::dist (tx, tz, mVertices[i].x, mVertices[i].z);
-        if (dist2 > radius)
-          continue;
-
-        glm::vec3 vec;
-        bool res = mt->getWorld()->GetVertex(tx, tz, &vec);
-        if (res)
-        {
-            // float h = vec.y;
-            TotalHeight += (1.0f - dist2 / radius) * vec.y;
-            TotalWeight += (1.0f - dist2 / radius);
-        }
-
-        /*
-        // auto h (height (tx, tz));
-        auto h = height(tx, tz);
-        if (h)
-        {
-          TotalHeight += (1.0f - dist2 / radius) * h.value();
-          TotalWeight += (1.0f - dist2 / radius);
-        }*/
+        float const weight = 1.f - sample_distance / radius;
+        total_height += weight * sample.y;
+        total_weight += weight;
       }
     }
-
-    float target = TotalHeight / TotalWeight;
-    float& y = mVertices[i].y;
-
-    if ((target > y && !mode.raise) || (target < y && !mode.lower))
-    {
-      continue;
-    }
-
-    y = glm::mix
-      ( 
-        y,
-        target,
-        BrushType == eFlattenType_Flat ? remain
-      : BrushType == eFlattenType_Linear ? remain * (1.f - dist / radius)
-      : BrushType == eFlattenType_Smooth ? pow (remain, 1.f + dist / radius)
-      : throw std::logic_error ("bad brush type")
-      );
-
-    changed = true;
   }
 
-  if (changed)
-  {
-    registerChunkUpdate(ChunkUpdateFlags::VERTEX);
-  }
+  if (require_finite && !(total_weight > 0.f)) return std::nullopt;
+  float const target = total_height / total_weight;
+  if (require_finite && !std::isfinite(target)) return std::nullopt;
+  if ((target > vertex.y && !mode.raise) || (target < vertex.y && !mode.lower)) return std::nullopt;
 
-  return changed;
+  return glm::mix(vertex.y, target,
+    brushType == eFlattenType_Flat ? remain
+    : brushType == eFlattenType_Linear ? remain * (1.f - distance / radius)
+    : brushType == eFlattenType_Smooth ? pow(remain, 1.f + distance / radius)
+    : throw std::logic_error("bad brush type"));
 }
 
 bool MapChunk::changeTerrainProcessVertex(glm::vec3 const& pos, glm::vec3 const& vertex, float& dt,

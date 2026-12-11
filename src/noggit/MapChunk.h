@@ -14,6 +14,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <optional>
 #include <unordered_set>
 
 namespace BlizzardArchive
@@ -44,6 +45,7 @@ class MapTile;
 class ModelInstance;
 class TextureSet;
 class WMOInstance;
+class World;
 
 class QPixmap;
 
@@ -189,12 +191,17 @@ public:
 
   //! \todo implement Action stack for these
   bool changeTerrain(glm::vec3 const& pos, float change, float radius, int BrushType, float inner_radius);
-  bool flattenTerrain(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode, const glm::vec3& origin, math::degrees angle, math::degrees orientation);
-  bool blurTerrain ( glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode
-                   /*, std::function<std::optional<float>(float, float)> height*/
-                   );
+  bool flattenTerrain(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode,
+                      const glm::vec3& origin, math::degrees angle, math::degrees orientation);
+  bool blurTerrain(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode);
 
-  bool changeTerrainProcessVertex(glm::vec3 const& pos, glm::vec3 const& vertex, float& dt, float radiusOuter, float radiusInner, int brushType);
+  static bool changeTerrainProcessVertex(glm::vec3 const& pos, glm::vec3 const& vertex, float& dt,
+                                         float radiusOuter, float radiusInner, int brushType);
+  static std::optional<float> flattenHeightAt(glm::vec3 const& vertex, glm::vec3 const& pos, float remain,
+    float radius, int brushType, flatten_mode const& mode, glm::vec3 const& origin,
+    math::degrees angle, math::degrees orientation);
+  static std::optional<float> blurHeightAt(glm::vec3 const& vertex, glm::vec3 const& pos, float remain,
+    float radius, int brushType, flatten_mode const& mode, World const& world, bool require_finite = true);
   auto stamp(glm::vec3 const& pos, float dt, QImage const* img, float radiusOuter
   , float radiusInner, int brushType, bool sculpt) -> void;
   void selectVertex(glm::vec3 const& pos, float radius, std::unordered_set<glm::vec3*>& vertices);

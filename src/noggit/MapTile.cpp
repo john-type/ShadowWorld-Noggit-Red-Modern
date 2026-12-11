@@ -5,6 +5,7 @@
 #include <noggit/Log.h>
 #include <noggit/MapChunk.h>
 #include <noggit/MapTile.h>
+#include <noggit/formats/adt/ForeverTerrainDiagnostic.hpp>
 #include <noggit/formats/adt/ShadowlandsADTCodec.hpp>
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
 #include <noggit/DerivedMapState.hpp>
@@ -27,6 +28,7 @@
 #include <util/sExtendableArray.hpp>
 
 #include <QtCore/QSettings>
+#include <noggit/formats/adt/ForeverTerrainDiagnosticFiles.hpp>
 
 #include <algorithm>
 #include <cassert>
@@ -40,6 +42,45 @@
 
 namespace
 {
+  void capture_forever_terrain_border_failure(World const& world, TileIndex const& tile, TileIndex const& neighbor,
+    Noggit::Formats::ADT::TerrainLodBorderTile const& current, Noggit::Formats::ADT::TerrainLodBorderTile const& companion,
+    int dx, int dz, std::string_view failure)
+  {
+    if (qgetenv("NOGGIT_FOREVER_TERRAIN_DIAGNOSTICS") != "1") return;
+    try
+    {
+      namespace Diagnostic = Noggit::Formats::ADT::ForeverTerrainDiagnostic;
+      auto const filename = [&](TileIndex const& index) {
+        return world.basename + "_" + std::to_string(index.x) + "_" + std::to_string(index.z);
+      };
+      auto const own_name = filename(tile), neighbor_name = filename(neighbor);
+      auto const live_tiles = std::array{world.mapIndex.getTile(tile), world.mapIndex.getTile(neighbor)};
+      auto live_sample = [&](unsigned i, unsigned chunk, unsigned vertex) -> std::optional<std::array<float, 2>> {
+        auto* live_tile = live_tiles[i];
+        if (!live_tile || !live_tile->finishedLoading() || live_tile->loading_failed()) return std::nullopt;
+        auto* data = live_tile->getChunk(chunk % 16, chunk / 16);
+        if (!data || !data->savedHeights()) return std::nullopt;
+        return std::array{(*data->savedHeights())[vertex], data->getHeightmap()[vertex].y};
+      };
+      auto const entries = std::array{
+        Diagnostic::BorderTile{own_name, current.originalRoot, current.originalLod, current.updatedRoot, current.updatedLod},
+        Diagnostic::BorderTile{neighbor_name, companion.originalRoot, companion.originalLod, companion.updatedRoot, companion.updatedLod}
+      };
+      auto const directory = Diagnostic::writeCapture({
+        {QString::fromStdString(own_name + "-snapshot.txt"),
+         Diagnostic::snapshot(current.originalRoot, current.originalLod, current.updatedRoot, true)},
+        {QString::fromStdString(neighbor_name + "-snapshot.txt"),
+         Diagnostic::snapshot(companion.originalRoot, companion.originalLod, companion.updatedRoot, true)},
+        {QStringLiteral("report.txt"), Diagnostic::borderReport(entries, dx, dz, failure, live_sample)}
+      });
+      Log << "[ADT Save] Captured failed Forever terrain border at " << directory.toStdString() << std::endl;
+    }
+    catch (std::exception const& error)
+    {
+      LogError << "[ADT Save] Could not capture the failed Forever terrain border: " << error.what() << std::endl;
+    }
+  }
+
   void validate_forever_terrain_borders(World const& world, TileIndex const& tile,
     BlizzardArchive::ClientData* client, Noggit::Formats::ADT::ForeverExportFiles const& files,
     std::vector<std::array<int, 2>> const& directions)
@@ -89,7 +130,15 @@ namespace
         auto const neighbor_root = load(neighbor_root_path), neighbor_lod = load(neighbor_lod_path);
         TerrainLodBorderTile const companion{neighbor_root, neighbor_lod,
           neighbor_root_new ? *neighbor_root_new : neighbor_root, neighbor_lod_new ? *neighbor_lod_new : neighbor_lod};
-        TerrainLodUpdater::verifySharedBorder(current, companion, dx, dz);
+        try
+        {
+          TerrainLodUpdater::verifySharedBorder(current, companion, dx, dz);
+        }
+        catch (std::exception const& error)
+        {
+          capture_forever_terrain_border_failure(world, tile, neighbor, current, companion, dx, dz, error.what());
+          throw;
+        }
       }
       catch (std::exception const& error)
       {

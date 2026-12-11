@@ -11,6 +11,8 @@
 #include <iomanip>
 #include <istream>
 #include <locale>
+#include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -93,7 +95,8 @@ namespace Noggit::Formats::ADT::ForeverTerrainDiagnostic
     }
   }
 
-  inline std::string snapshot(Bytes const& original, Bytes const& native_lod, Bytes const& edited)
+  inline std::string snapshot(Bytes const& original, Bytes const& native_lod, Bytes const& edited,
+                              bool allow_unchanged = false)
   {
     using namespace detail;
     auto const before = heightOffsets(original), after = heightOffsets(edited);
@@ -129,14 +132,15 @@ namespace Noggit::Formats::ADT::ForeverTerrainDiagnostic
         add(false, v, old_sample, new_sample);
       }
     }
-    require(has_change, "Forever terrain snapshot contains no changed heights.");
+    require(has_change || allow_unchanged, "Forever terrain snapshot contains no changed heights.");
     capture << "end\n# Absolute height changes: " << std::dec << absolute_changes
             << "\n# Relative samples changed without changing height: " << encoding_changes
             << "\n# Changed chunk bases: " << rebased_chunks << '\n';
     return capture.str();
   }
 
-  inline Bytes replay(Bytes const& original, Bytes const& native_lod, std::istream& snapshot)
+  inline Bytes replay(Bytes const& original, Bytes const& native_lod, std::istream& snapshot,
+                      bool allow_unchanged = false)
   {
     using namespace detail;
     auto nextLine = [&](std::string& line) {
@@ -161,7 +165,7 @@ namespace Noggit::Formats::ADT::ForeverTerrainDiagnostic
     {
       if (line == "end")
       {
-        require(has_change, "Forever terrain snapshot contains no changed samples.");
+        require(has_change || allow_unchanged, "Forever terrain snapshot contains no changed samples.");
         return edited;
       }
       unsigned x = 0, y = 0, vertex = 0;
@@ -185,5 +189,110 @@ namespace Noggit::Formats::ADT::ForeverTerrainDiagnostic
       has_change = true;
     }
     throw std::runtime_error("Incomplete Forever terrain snapshot.");
+  }
+
+  struct BorderTile
+  {
+    std::string_view name;
+    Bytes const& originalRoot;
+    Bytes const& originalLod;
+    Bytes const& stagedRoot;
+    Bytes const& stagedLod;
+  };
+
+  inline std::string checksum(Bytes const& bytes)
+  {
+    std::ostringstream result;
+    result.imbue(std::locale::classic());
+    result << std::hex << std::setfill('0') << std::setw(16) << detail::fingerprint(bytes);
+    return result.str();
+  }
+
+  inline std::string borderReport(std::array<BorderTile, 2> const& tiles, int dx, int dz,
+                                 std::string_view failure, auto const& live_sample)
+  {
+    using namespace detail;
+    std::ostringstream report;
+    report.imbue(std::locale::classic());
+    report << std::setprecision(std::numeric_limits<double>::max_digits10)
+           << "Forever terrain border diagnostic v1\n" << failure << "\ndirection " << dx << ' ' << dz << '\n';
+
+    struct Sample
+    {
+      unsigned tile, chunk, vertex;
+      std::uint32_t old_base, new_base, old_relative, new_relative;
+      float original, staged;
+      std::optional<std::array<float, 2>> editor;
+
+      bool edited() const
+      {
+        return original != staged || (editor && (*editor)[0] != (*editor)[1]);
+      }
+    };
+    auto append_float = [&](float value) {
+      report << value << '/' << std::hex << std::setfill('0') << std::setw(8) << std::bit_cast<std::uint32_t>(value)
+             << std::dec;
+    };
+    auto append_sample = [&](Sample const& sample) {
+      report << "tile " << sample.tile << " chunk " << sample.chunk % 16 << ',' << sample.chunk / 16 << " sample "
+             << sample.vertex << " original=";
+      append_float(sample.original);
+      if (sample.editor)
+      {
+        report << " saved=";
+        append_float((*sample.editor)[0]);
+        report << " editor=";
+        append_float((*sample.editor)[1]);
+      }
+      report << " staged=";
+      append_float(sample.staged);
+      report << " base=" << std::hex << std::setw(8) << sample.old_base << "->" << std::setw(8) << sample.new_base
+             << " relative=" << std::setw(8) << sample.old_relative << "->" << std::setw(8) << sample.new_relative
+             << std::dec << '\n';
+    };
+
+    std::array<std::vector<Sample>, 129> shared;
+    for (unsigned i = 0; i < tiles.size(); ++i)
+    {
+      auto const& tile = tiles[i];
+      auto const before = heightOffsets(tile.originalRoot), after = heightOffsets(tile.stagedRoot);
+      report << "\ntile " << i << ' ' << tile.name << "\nbaseline " << checksum(tile.originalRoot) << ' '
+             << checksum(tile.originalLod) << "\nstaged " << checksum(tile.stagedRoot) << ' '
+             << checksum(tile.stagedLod) << '\n';
+      for (unsigned chunk = 0; chunk < before.size(); ++chunk)
+      {
+        auto const old_base = word(tile.originalRoot, before[chunk].base);
+        auto const new_base = word(tile.stagedRoot, after[chunk].base);
+        for (unsigned vertex = 0; vertex < 145; ++vertex)
+        {
+          auto const old_relative = word(tile.originalRoot, before[chunk].samples + 4 * vertex);
+          auto const new_relative = word(tile.stagedRoot, after[chunk].samples + 4 * vertex);
+          Sample const sample{i, chunk, vertex, old_base, new_base, old_relative, new_relative,
+            std::bit_cast<float>(old_base) + std::bit_cast<float>(old_relative),
+            std::bit_cast<float>(new_base) + std::bit_cast<float>(new_relative), live_sample(i, chunk, vertex)};
+          if (sample.edited()) append_sample(sample);
+          auto const row = vertex / 17;
+          auto const col = vertex % 17;
+          if (col >= 9) continue;
+          auto const x = chunk % 16 * 8 + col, z = chunk / 16 * 8 + row;
+          auto const x_edge = dx * (i ? -1 : 1), z_edge = dz * (i ? -1 : 1);
+          if ((x_edge && x != (x_edge < 0 ? 0u : 128u)) || (z_edge && z != (z_edge < 0 ? 0u : 128u))) continue;
+          shared[dx && dz ? 0 : dx ? z : x].push_back(sample);
+        }
+      }
+    }
+
+    for (unsigned index = 0; index < shared.size(); ++index)
+    {
+      auto const& copies = shared[index];
+      if (!std::any_of(copies.begin(), copies.end(), [](auto const& sample) { return sample.edited(); })) continue;
+      auto const [least, greatest] = std::minmax_element(copies.begin(), copies.end(),
+        [](auto const& lhs, auto const& rhs) { return lhs.staged < rhs.staged; });
+      auto const coordinate = [index](int direction) { return direction < 0 ? 0u : direction > 0 ? 128u : index; };
+      report << "\nshared ROOT " << coordinate(dx) << ',' << coordinate(dz) << " / " << coordinate(-dx) << ','
+             << coordinate(-dz) << " staged span=" << double(greatest->staged) - least->staged << " yards\n";
+      for (auto const& copy : copies) append_sample(copy);
+    }
+    return report.str();
   }
 }

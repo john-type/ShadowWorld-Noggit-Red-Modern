@@ -27,6 +27,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <noggit/formats/adt/ForeverTerrainDiagnosticFiles.hpp>
 #include <memory>
 #include <optional>
 
@@ -114,15 +115,12 @@ namespace Noggit::Formats::ADT
       {
         if (holes) throw std::runtime_error("Height snapshots cannot replay hole changes.");
         auto const snapshot = ForeverTerrainDiagnostic::snapshot(original_root, original_lod, updated_root);
-        auto const path = QDir::current().absoluteFilePath(QStringLiteral("noggit-forever-terrain-snapshot.txt"));
-        QSaveFile file(path);
-        file.setDirectWriteFallback(false);
-        if (!file.open(QIODevice::WriteOnly)
-            || file.write(snapshot.data(), static_cast<qint64>(snapshot.size())) != static_cast<qint64>(snapshot.size())
-            || !file.commit())
-          throw std::runtime_error("Could not write " + path.toStdString() + ": " + file.errorString().toStdString());
+        auto const directory = ForeverTerrainDiagnostic::writeCapture({
+          {QStringLiteral("noggit-forever-terrain-snapshot.txt"), snapshot}
+        });
         Log << "[ADT Save] Captured the failed Forever terrain edit for " << root_path
-            << " at " << path.toStdString() << std::endl;
+            << " at " << QDir(directory).filePath(QStringLiteral("noggit-forever-terrain-snapshot.txt")).toStdString()
+            << std::endl;
       }
       catch (std::exception const& error)
       {

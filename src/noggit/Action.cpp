@@ -59,18 +59,23 @@ void Noggit::Action::undo(bool redo)
 
   if (_flags & ActionFlags::eCHUNKS_TERRAIN)
   {
-    for (auto& pair : redo ? _chunk_terrain_post : _chunk_terrain_pre)
+    auto const& snapshots = redo ? _chunk_terrain_post : _chunk_terrain_pre;
+    for (auto const& pair : snapshots)
     {
       std::memcpy(&pair.first->mVertices, pair.second.data(), 145 * 3 * sizeof(float));
-
       pair.first->registerChunkUpdate(ChunkUpdateFlags::VERTEX);
-
     }
-    for (auto& pair : redo ? _chunk_terrain_post : _chunk_terrain_pre)
+    auto* world = _map_view->getWorld();
+    std::vector<MapChunk*> forever_chunks;
+    for (auto const& pair : snapshots)
     {
-      _map_view->getWorld()->recalc_norms(pair.first);
+      if (pair.first->savedHeights())
+        forever_chunks.push_back(pair.first);
+      else
+        world->recalc_norms(pair.first);
     }
-    _map_view->getWorld()->updateVertexCenter();
+    if (!forever_chunks.empty()) world->refreshForeverTerrainNormals(forever_chunks);
+    world->updateVertexCenter();
   }
   if (_flags & ActionFlags::eCHUNKS_TEXTURE)
   {
@@ -415,6 +420,12 @@ void Noggit::Action::finish()
 {
   if (_flags & ActionFlags::eCHUNKS_TERRAIN)
   {
+    // Examining a Forever chunk during a stroke does not make it an edit.
+    // Drop identical snapshots before they can acquire undo/redo ownership.
+    std::erase_if(_chunk_terrain_pre, [](auto const& pair) {
+      return pair.first->savedHeights()
+          && std::memcmp(&pair.first->mVertices, pair.second.data(), 145 * 3 * sizeof(float)) == 0;
+    });
     _chunk_terrain_post.resize(_chunk_terrain_pre.size());
 
     for (int i = 0; i < _chunk_terrain_pre.size(); ++i)

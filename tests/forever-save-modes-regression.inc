@@ -3,21 +3,37 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <forward_list>
 #include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
+#include <string_view>
 #include <vector>
 #include <noggit/MapHeaders.h>
 #include <noggit/Alphamap.hpp>
+#include <noggit/tool_enums.hpp>
+#include <math/trig.hpp>
+
+#define ZoneScoped ((void)0)
+#define NOGGIT_CUR_ACTION (_terrain_action)
+
+namespace misc
+{
+  float getShortestDist(float x, float z, float squareX, float squareZ, float unitSize);
+}
 
 namespace
 {
@@ -72,6 +88,7 @@ namespace Noggit::Formats::ADT
   struct TerrainLodUpdater
   {
     static inline std::vector<std::array<unsigned, 8>> verified_sources;
+    static inline bool reject_border = false;
     static void verifySharedBorder(TerrainLodBorderTile const& current, TerrainLodBorderTile const& neighbor,
                                    int dx, int dz)
     {
@@ -79,6 +96,7 @@ namespace Noggit::Formats::ADT
       verified_sources.push_back({current.root_before.at(0), current.lod_before.at(0),
         current.root_after.at(0), current.lod_after.at(0), neighbor.root_before.at(0), neighbor.lod_before.at(0),
         neighbor.root_after.at(0), neighbor.lod_after.at(0)});
+      if (reject_border) throw std::runtime_error("Shared ROOT mismatch");
     }
   };
 }
@@ -87,12 +105,25 @@ enum class derived_save_policy { rebuild };
 constexpr auto rebuild = derived_save_policy::rebuild;
 struct World;
 struct MapTile;
+struct TerrainActionFixture;
 static constexpr std::size_t mapbufsize = 145;
 struct TileIndex
 {
-  int x, z;
-  bool is_valid() const { return x >= 0 && x < 3 && z == 0; }
+  int x = 0, z = 0;
+  TileIndex() = default;
+  TileIndex(int x_coord, int z_coord) : x(x_coord), z(z_coord) {}
+  explicit TileIndex(glm::vec3 const& pos)
+    : x(static_cast<int>(std::floor(pos.x / TILESIZE))), z(static_cast<int>(std::floor(pos.z / TILESIZE))) {}
+  bool is_valid() const { return x >= 0 && x < 64 && z >= 0 && z < 64; }
 };
+
+std::string captured_border_failure;
+void capture_forever_terrain_border_failure(World const&, TileIndex const&, TileIndex const&,
+  Noggit::Formats::ADT::TerrainLodBorderTile const&, Noggit::Formats::ADT::TerrainLodBorderTile const&,
+  int, int, std::string_view failure)
+{
+  captured_border_failure = failure;
+}
 
 namespace Noggit { enum class NoggitRenderContext { MAP_VIEW }; }
 namespace BlizzardArchive
@@ -182,6 +213,7 @@ struct MapChunk
   MapTile* mt;
   bool first;
   int px, py;
+  float xbase = 0.f, zbase = 0.f;
   std::unique_ptr<TextureSet> texture_set;
   glm::vec3 mVertices[mapbufsize]{};
   std::unique_ptr<std::array<float, mapbufsize>> _saved_heights;
@@ -198,21 +230,34 @@ struct MapChunk
   unsigned saveEditFlags() const;
   void clearSaveEditFlags();
   void captureSavedHeights();
+  auto const* savedHeights() const { return _saved_heights.get(); }
   bool hasUnsavedHeightChange() const;
   bool hasUnsavedAdjacentHeightChange() const;
   bool recordedSaveEdits() const;
   void recordCalculatedNormals(bool explicit_edit);
   void commitSavedHoleMask();
   int addTexture(scoped_blp_texture_reference texture);
+  bool GetVertex(float, float, glm::vec3*);
+  bool changeTerrain(glm::vec3 const&, float, float, int, float);
+  bool flattenTerrain(glm::vec3 const&, float, float, int, flatten_mode const&, glm::vec3 const&, math::degrees, math::degrees);
+  bool blurTerrain(glm::vec3 const&, float, float, int, flatten_mode const&);
+  static bool changeTerrainProcessVertex(glm::vec3 const&, glm::vec3 const&, float&, float, float, int);
+  static std::optional<float> flattenHeightAt(glm::vec3 const&, glm::vec3 const&, float, float, int,
+    flatten_mode const&, glm::vec3 const&, math::degrees, math::degrees);
+  static std::optional<float> blurHeightAt(glm::vec3 const&, glm::vec3 const&, float, float, int,
+    flatten_mode const&, World const&, bool require_finite = true);
 };
 
 struct MapTile
 {
   int id;
   TileIndex index{};
+  float xbase, zbase;
   World* _world = nullptr;
   std::atomic_bool changed{false};
   bool loaded = true;
+  bool failLoad = false;
+  unsigned load_waits = 0;
   bool failStage = false;
   bool failObjectValidation = false;
   std::function<void(Noggit::Formats::ADT::ForeverExportFiles const&)> validateTerrainBorder;
@@ -222,19 +267,28 @@ struct MapTile
   std::string _last_save_failure;
   std::set<unsigned> _forever_object_edits;
   std::array<std::array<std::unique_ptr<MapChunk>, 16>, 16> mChunks;
-  explicit MapTile(int tile_id) : id(tile_id), index{tile_id % 64, tile_id / 64}
+  explicit MapTile(int tile_id) : id(tile_id), index{tile_id % 64, tile_id / 64},
+    xbase(index.x * TILESIZE), zbase(index.z * TILESIZE)
   {
     for (unsigned y = 0; y < 16; ++y)
       for (unsigned x = 0; x < 16; ++x)
+      {
         mChunks[y][x] = std::make_unique<MapChunk>(this, x, y);
+        mChunks[y][x]->xbase = xbase + x * CHUNKSIZE;
+        mChunks[y][x]->zbase = zbase + y * CHUNKSIZE;
+      }
   }
   std::set<unsigned> const& foreverObjectEdits() const { return _forever_object_edits; }
   std::string const& lastSaveFailure() const { return _last_save_failure; }
   World* getWorld() const { return _world; }
   void completeForeverSave();
   bool hasPendingForeverEdits() const;
-  bool loading_failed() const { return false; }
+  bool loading_failed() const { return failLoad; }
+  bool finishedLoading() const { return loaded; }
+  void wait_until_loaded() { ++load_waits; loaded = true; }
   MapChunk* getChunk(int x, int y) const { return mChunks[y][x].get(); }
+  bool GetVertex(float, float, glm::vec3*);
+  std::vector<MapChunk*> chunks_in_range(glm::vec3 const&, float) const;
   void markForeverObjectEdited(std::uint32_t uid);
   void markForeverLiquidEdited();
   void registerChunkUpdate(unsigned flags);
@@ -301,6 +355,7 @@ struct World
 {
   MapIndex& mapIndex;
   std::string basename = "Azeroth";
+  TerrainActionFixture* _terrain_action = nullptr;
   struct Horizon
   {
     void update_horizon_tile(MapTile* tile) { refreshed.push_back(tile->id); }
@@ -309,8 +364,19 @@ struct World
   unsigned drains = 0;
   void wait_for_all_tile_updates() { ++drains; }
   std::string const& nativeObjectCoverageError() const { return coverageError; }
-  void recalc_norms(MapChunk* chunk) { chunk->recordCalculatedNormals(false); }
+  void recalc_norms(MapChunk* chunk, bool explicit_edit = false) const { chunk->recordCalculatedNormals(explicit_edit); }
   void updateVertexCenter() {}
+  template<typename Fun>
+  bool for_all_chunks_in_range(glm::vec3 const&, float, Fun&&);
+  template<typename Fun, typename Post>
+  bool for_all_chunks_in_range(glm::vec3 const&, float, Fun&&, Post&&);
+  MapChunk* loadedForeverTerrainChunk(int x, int z) const;
+  void refreshForeverTerrainNormals(std::vector<MapChunk*> const&) const;
+  bool applyForeverTerrainBrush(glm::vec3 const&, float, std::function<std::optional<float>(glm::vec3 const&)> const&);
+  bool GetVertex(float, float, glm::vec3*) const;
+  bool changeTerrain(glm::vec3 const&, float, float, int, float);
+  void flattenTerrain(glm::vec3 const&, float, float, int, flatten_mode const&, glm::vec3 const&, math::degrees, math::degrees);
+  void blurTerrain(glm::vec3 const&, float, float, int, flatten_mode const&);
 };
 
 namespace
@@ -344,10 +410,22 @@ struct MapIndex
         if (entry.tile && entry.tile->loaded) result.push_back(entry.tile.get());
     return result;
   }
+  std::vector<MapTile*> tiles_in_range(glm::vec3 const& pos, float radius)
+  {
+    std::vector<MapTile*> result;
+    for (auto* tile : loaded_tiles())
+      if (misc::getShortestDist(pos.x, pos.z, tile->xbase, tile->zbase, TILESIZE) <= radius)
+        result.push_back(tile);
+    return result;
+  }
   void ensureModernWdtInProject() { check(!changed, "Unexpected topology change"); ++wdtChecks; }
   void save() { throw std::logic_error("Unexpected WDT rebuild"); }
   void saveMaxUID() {}
-  bool tileLoaded(TileIndex const& tile) const { return mTiles[tile.z][tile.x].tile->loaded; }
+  bool tileLoaded(TileIndex const& tile) const
+  {
+    auto const* target = getTile(tile);
+    return target && target->loaded;
+  }
   bool hasTile(TileIndex const& tile) const { return getTile(tile) != nullptr; }
   bool has_unsaved_changes(TileIndex const& tile) const
   {
@@ -392,6 +470,8 @@ struct TerrainActionFixture
   MapView* _map_view;
   unsigned _flags = ActionFlags::eCHUNKS_TERRAIN;
   std::vector<std::pair<MapChunk*, std::array<float, 145 * 3>>> _chunk_terrain_pre, _chunk_terrain_post;
+  void registerChunkTerrainChange(MapChunk* chunk);
+  void finish();
   void apply(bool redo);
 };
 
@@ -496,7 +576,6 @@ void testLoadedLayersAndUndo()
   action.apply(true);
   sculpted->endChunkUpdates();
   auto* seam = neighbor.getChunk(0, 0);
-  seam->recordCalculatedNormals(false);
   check(sculpted->hasUnsavedHeightChange() && (seam->saveEditFlags() & ChunkUpdateFlags::NORMALS)
           && neighbor.hasPendingForeverEdits(), "A cross-tile seam did not keep derived normals for the edited height");
   action.apply(false);
@@ -505,8 +584,11 @@ void testLoadedLayersAndUndo()
   check(map.saveChanged(&world, false, rebuild) && staged.empty() && batches == 0,
         "A restored edit staged or published a tile");
 
+  sculpted = current.getChunk(7, 7);
+  action._chunk_terrain_pre.front().first = sculpted;
+  action._chunk_terrain_post.front().first = sculpted;
   action.apply(true);
-  check(current.hasPendingForeverEdits(), "Redo did not become a persistent edit");
+  check(current.hasPendingForeverEdits(), "A localized redo did not become a persistent edit");
   Log.str("");
   check(map.saveChanged(&world, false, rebuild) && published == std::vector{0}
           && sculpted->mVertices[0].y == 0.5f && !current.hasPendingForeverEdits(),
@@ -761,6 +843,280 @@ void testUnloadedTerrainCompanion()
   validate_forever_terrain_borders(world, current.index, &client, candidates, {{1, 0}});
   check(verified.back() == std::array<unsigned, 8>{1, 2, 5, 6, 3, 4, 7, 8},
         "Border verification ignored the staged companion or altered its native reference");
+  TerrainLodUpdater::reject_border = true;
+  bool refused = false;
+  try { validate_forever_terrain_borders(world, current.index, &client, candidates, {{1, 0}}); }
+  catch (std::runtime_error const& error) { refused = std::string_view{error.what()}.ends_with("Shared ROOT mismatch"); }
+  TerrainLodUpdater::reject_border = false;
+  check(refused && captured_border_failure == "Shared ROOT mismatch",
+        "Batch border failure did not preserve its original error and capture the two attempted candidates");
+}
+
+struct BrushScene
+{
+  MapIndex map;
+  World world{map};
+  TerrainActionFixture::MapView view{&world};
+  TerrainActionFixture action{&view};
+
+  BrushScene() { world._terrain_action = &action; }
+
+  MapTile& load(int x, int z)
+  {
+    auto& tile = map.mTiles[z][x].tile;
+    tile = std::make_unique<MapTile>(z * 64 + x);
+    tile->_world = &world;
+    for (auto& chunks : tile->mChunks)
+      for (auto& chunk : chunks)
+        for (int row = 0, vertex = 0; row < 17; ++row)
+          for (int col = 0; col < (row % 2 ? 8 : 9); ++col, ++vertex)
+          {
+            auto const dx = col * UNITSIZE + (row % 2 ? 0.5f * UNITSIZE : 0.f);
+            auto const dz = row * 0.5f * UNITSIZE;
+            chunk->mVertices[vertex] = {chunk->xbase + dx, 0.f, chunk->zbase + dz};
+          }
+    return *tile;
+  }
+
+  void capture() const
+  {
+    for (auto const& row : map.mTiles)
+      for (auto const& entry : row)
+        if (entry.tile && entry.tile->getWorld())
+          for (auto const& chunks : entry.tile->mChunks)
+            for (auto const& chunk : chunks)
+              chunk->captureSavedHeights();
+  }
+};
+
+struct SeamCopy
+{
+  MapChunk* chunk;
+  unsigned vertex;
+  glm::vec3& position() const { return chunk->mVertices[vertex]; }
+};
+
+std::array<SeamCopy, 4> roundedSeamCopies(BrushScene& scene)
+{
+  auto& west = scene.load(31, 26);
+  auto& east = scene.load(32, 26);
+  return {{{west.getChunk(15, 10), 144}, {east.getChunk(0, 10), 136},
+           {west.getChunk(15, 11), 8}, {east.getChunk(0, 11), 0}}};
+}
+
+void expectSeamHeight(std::array<SeamCopy, 4> const& copies, float expected)
+{
+  for (auto const& copy : copies)
+    check(copy.position().y == expected, "The authored brush height disagrees between seam copies");
+}
+
+void expectBrushAction(std::array<SeamCopy, 4> const& copies, TerrainActionFixture const& action)
+{
+  for (auto const& copy : copies)
+  {
+    check(std::ranges::count_if(action._chunk_terrain_pre, [&](auto const& saved) { return saved.first == copy.chunk; }) == 1,
+          "The stroke did not register each seam owner exactly once for Undo");
+    auto const flags = copy.chunk->saveEditFlags();
+    check((flags & (ChunkUpdateFlags::VERTEX | ChunkUpdateFlags::NORMALS))
+            == (ChunkUpdateFlags::VERTEX | ChunkUpdateFlags::NORMALS),
+          "The stroke did not preserve both the seam height and derived normals for save");
+  }
+}
+
+void testBrushAtRoundedSharedPosition()
+{
+  clearWrites();
+  BrushScene scene;
+  auto const copies = roundedSeamCopies(scene);
+  constexpr float base = std::bit_cast<float>(0x41ecaa27u);
+  for (auto const& copy : copies) copy.position().y = base;
+  scene.capture();
+  auto& east = *scene.map.mTiles[26][32].tile;
+  east.loaded = false;
+
+  auto const near = copies[0].position();
+  auto const far = copies[3].position();
+  check(std::bit_cast<std::uint32_t>(near.x) == 0x46855555u
+        && std::bit_cast<std::uint32_t>(near.z) == 0x465e6554u
+        && std::bit_cast<std::uint32_t>(far.z) == 0x465e6555u,
+        "The geometry does not reproduce the captured one-ULP brush boundary");
+  auto const radius = (far.z - near.z) * 0.5f;
+  auto delta = 0.125f;
+  check(copies[0].chunk->changeTerrainProcessVertex(near, near, delta, radius, 0.f, eTerrainType_Flat)
+        && !copies[3].chunk->changeTerrainProcessVertex(near, far, delta, radius, 0.f, eTerrainType_Flat),
+        "The one-ULP fixture did not distinguish direct brush intersections");
+  scene.world.changeTerrain(near, 0.125f, radius, eTerrainType_Flat, 0.f);
+  expectSeamHeight(copies, base);
+  check(!east.loaded, "A stamp outside the canonical radius loaded a companion");
+  scene.world.changeTerrain(far, 0.125f, radius, eTerrainType_Flat, 0.f);
+  check(east.loaded && east.load_waits == 1, "An edited shared sample failed to load its companion exactly once");
+  expectSeamHeight(copies, base + 0.125f);
+  scene.world.changeTerrain(near, 0.25f, radius * 3.f, eTerrainType_Flat, 0.f);
+  scene.world.changeTerrain(far, -0.0625f, radius, eTerrainType_Flat, 0.f);
+  constexpr float edited = base + 0.3125f;
+  expectSeamHeight(copies, edited);
+  expectBrushAction(copies, scene.action);
+  auto* normal_only = scene.map.mTiles[26][31].tile->getChunk(14, 10);
+  check((normal_only->saveEditFlags() & (ChunkUpdateFlags::VERTEX | ChunkUpdateFlags::NORMALS))
+          == ChunkUpdateFlags::NORMALS,
+        "The brush did not refresh the loaded normal halo outside its height samples");
+
+  scene.action.finish();
+  scene.action.apply(false);
+  expectSeamHeight(copies, base);
+  check(scene.map.saveChanged(&scene.world, false, rebuild) && staged.empty() && published.empty(),
+        "Undoing both ADTs to their saved heights staged a seam or normals");
+  clearWrites();
+  scene.action.apply(true);
+  expectSeamHeight(copies, edited);
+  expectBrushAction(copies, scene.action);
+  check(scene.map.saveChanged(&scene.world, false, rebuild) && published == std::vector{26 * 64 + 31, 26 * 64 + 32}
+          && completed == published && batches == 1,
+        "Redo did not commit both edited ADTs together");
+
+  BrushScene reopened;
+  auto const reopened_copies = roundedSeamCopies(reopened);
+  for (auto const& copy : reopened_copies) copy.position().y = edited;
+  reopened.capture();
+  clearWrites();
+  check(reopened.map.saveall(&reopened.world, rebuild) && staged.empty(),
+        "Reopening matching committed seam heights created extra edits");
+  reopened.world.changeTerrain(far, 0.0625f, radius, eTerrainType_Flat, 0.f);
+  expectSeamHeight(reopened_copies, edited + 0.0625f);
+  check(reopened.map.saveChanged(&reopened.world, false, rebuild) && published == std::vector{26 * 64 + 31, 26 * 64 + 32}
+          && completed == published && batches == 1,
+        "A new brush after reopening did not commit the same connected tiles");
+}
+
+void testBrushAtInheritedFourTileCorner()
+{
+  clearWrites();
+  BrushScene scene;
+  auto& northwest = scene.load(0, 0);
+  auto& northeast = scene.load(1, 0);
+  auto& southwest = scene.load(0, 1);
+  auto& southeast = scene.load(1, 1);
+  std::array<SeamCopy, 4> const copies{{{northwest.getChunk(15, 15), 144},
+    {northeast.getChunk(0, 15), 136}, {southwest.getChunk(15, 0), 8}, {southeast.getChunk(0, 0), 0}}};
+  std::array original{2.f, 4.f, 6.f, 8.f};
+  for (unsigned i = 0; i < copies.size(); ++i) copies[i].position().y = original[i];
+  auto& untouched_west = northwest.getChunk(15, 15)->mVertices[110].y;
+  auto& untouched_east = northeast.getChunk(0, 15)->mVertices[102].y;
+  untouched_west = 16.f;
+  untouched_east = 17.f;
+  scene.capture();
+
+  auto const offset = 0.2f * UNITSIZE;
+  auto const radius = 0.6f * UNITSIZE;
+  scene.world.changeTerrain({TILESIZE + offset, 0.f, TILESIZE + offset}, 1.f, radius, eTerrainType_Flat, 0.f);
+  expectSeamHeight(copies, 3.f);
+  scene.world.changeTerrain({TILESIZE - offset, 0.f, TILESIZE - offset}, -0.25f, radius, eTerrainType_Flat, 0.f);
+  scene.world.changeTerrain({TILESIZE + offset, 0.f, TILESIZE - offset}, 0.5f, radius, eTerrainType_Flat, 0.f);
+  expectSeamHeight(copies, 3.25f);
+  expectBrushAction(copies, scene.action);
+  unsigned corner_callbacks = 0;
+  scene.world.applyForeverTerrainBrush({TILESIZE, 0.f, TILESIZE}, 0.25f * UNITSIZE,
+    [&](glm::vec3 const& vertex) -> std::optional<float> {
+      if (vertex.x == TILESIZE && vertex.z == TILESIZE) ++corner_callbacks;
+      return std::nullopt;
+    });
+  check(corner_callbacks == 1, "The same logical corner vertex reached the brush calculator more than once");
+  check(untouched_west == 16.f && untouched_east == 17.f,
+        "A stroke repaired an unrelated inherited height difference");
+
+  scene.action.finish();
+  scene.action.apply(false);
+  for (unsigned i = 0; i < copies.size(); ++i)
+    check(copies[i].position().y == original[i], "Undo did not restore the inherited corner heights");
+  check(scene.map.saveChanged(&scene.world, false, rebuild) && staged.empty() && published.empty(),
+        "Undoing the corner staged an inherited height discrepancy");
+  clearWrites();
+  scene.action.apply(true);
+  expectSeamHeight(copies, 3.25f);
+  check(scene.map.saveall(&scene.world, rebuild) && published == std::vector{0, 1, 64, 65}
+          && completed == published && batches == 1 && untouched_west == 16.f && untouched_east == 17.f,
+        "Redo failed to commit the four edited tiles or left unrelated inherited samples changed");
+}
+
+void testBrushWithFailedCompanionLoad()
+{
+  clearWrites();
+  BrushScene scene;
+  auto const copies = roundedSeamCopies(scene);
+  constexpr float base = std::bit_cast<float>(0x41ecaa27u);
+  for (auto const& copy : copies) copy.position().y = base;
+  scene.capture();
+  auto& east = *scene.map.mTiles[26][32].tile;
+  east.loaded = false;
+  east.failLoad = true;
+  auto const center = copies[0].position();
+  check(!scene.world.changeTerrain(center, 0.125f, 0.25f * UNITSIZE, eTerrainType_Flat, 0.f),
+        "The brush reported success despite a failed terrain load");
+  check(east.load_waits == 1, "The brush did not attempt to load its missing companion");
+  expectSeamHeight(copies, base);
+  check(scene.map.saveChanged(&scene.world, false, rebuild) && staged.empty()
+          && published.empty() && completed.empty(), "An unrepeatable brush changed a tile or left it dirty");
+}
+
+void testReportedBrushFormula()
+{
+  BrushScene scene;
+  auto const copies = roundedSeamCopies(scene);
+  for (auto const& copy : copies) copy.position().y = 30.f;
+  scene.capture();
+  glm::vec3 const center{copies[0].position().x, 0.f, 14223.33203125f};
+  float delta_a = 1.f, delta_b = 1.f;
+  check(MapChunk::changeTerrainProcessVertex(center, copies[0].position(), delta_a, 20.f, 0.f, eTerrainType_Linear)
+        && MapChunk::changeTerrainProcessVertex(center, copies[3].position(), delta_b, 20.f, 0.f, eTerrainType_Linear)
+        && 30.f + delta_a == 30.5f && 30.f + delta_b == 30.499950408935547f,
+        "The original linear brush no longer reproduces the reported one-ULP coordinate discrepancy");
+  scene.world.changeTerrain(center, 1.f, 20.f, eTerrainType_Linear, 0.f);
+  expectSeamHeight(copies, 30.f + delta_b);
+}
+
+void testBlurUsesPreStampHeights()
+{
+  auto const seed = [](BrushScene& scene)
+  {
+    auto* west = scene.load(0, 0).getChunk(15, 0);
+    auto* east = scene.load(1, 0).getChunk(0, 0);
+    std::array<SeamCopy, 4> const copies{{{west, 58}, {west, 59}, {east, 51}, {east, 52}}};
+    std::array const heights{1.f, 40.f, 40.f, -5.f};
+    for (unsigned i = 0; i < copies.size(); ++i) copies[i].position().y = heights[i];
+    scene.capture();
+    return copies;
+  };
+  BrushScene unedited;
+  auto const original = seed(unedited);
+  auto const sceneX = [](int cell) { return static_cast<float>(cell * double(UNITSIZE)); };
+  glm::vec3 const center{sceneX(128), 0.f, sceneX(3)};
+  auto const radius = 2.5f * UNITSIZE;
+  flatten_mode const mode{true, true};
+  auto const read_target = [&](unsigned i)
+  {
+    auto const column = i == 0 ? 127 : i == 3 ? 129 : 128;
+    glm::vec3 const point{sceneX(column), original[i].position().y, center.z};
+    return MapChunk::blurHeightAt(point, center, 1.f, radius, eFlattenType_Flat, mode, unedited.world);
+  };
+  std::array const expected{read_target(0), read_target(1), read_target(2), read_target(3)};
+  check(std::ranges::all_of(expected, [](auto const& height) { return height.has_value(); })
+          && *expected[0] != original[0].position().y && *expected[1] != original[1].position().y,
+        "The selected Blur samples did not all yield meaningful source heights");
+  original[0].position().y = *expected[0];
+  check(read_target(1) != expected[1], "The Blur fixture cannot distinguish a partly updated source from a frozen one");
+
+  BrushScene edited;
+  auto const actual = seed(edited);
+  edited.world.blurTerrain(center, 1.f, radius, eFlattenType_Flat, mode);
+  for (unsigned i = 0; i < actual.size(); ++i)
+    check(actual[i].position().y == *expected[i], "Blur read an earlier edit from its own stamp");
+
+  glm::vec3 const flat_origin{center.x, 15.f, center.z};
+  edited.world.flattenTerrain(center, 1.f, 0.25f * UNITSIZE, eFlattenType_Flat, mode, flat_origin,
+                              math::degrees(0.f), math::degrees(0.f));
+  check(actual[1].position().y == 15.f && actual[2].position().y == 15.f
+          && actual[0].position().y == *expected[0] && actual[3].position().y == *expected[3],
+        "Flatten did not apply one contained target to both copies of the seam");
 }
 
 int main()
@@ -769,5 +1125,10 @@ int main()
   testSaveModeSelectionAndFailures();
   testTerrainBorderBatches();
   testUnloadedTerrainCompanion();
+  testBrushAtRoundedSharedPosition();
+  testBrushAtInheritedFourTileCorner();
+  testBrushWithFailedCompanionLoad();
+  testReportedBrushFormula();
+  testBlurUsesPreStampHeights();
   std::cout << "Forever tile load, edit epochs, Save Changed, Save All and Save Current passed\n";
 }

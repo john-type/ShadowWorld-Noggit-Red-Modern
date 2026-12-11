@@ -50,6 +50,7 @@
 #include <map>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -1560,6 +1561,9 @@ bool World::GetVertex(float x, float z, glm::vec3 *V) const
   }
 
   MapTile* adt = mapIndex.getTile(tile);
+  if (adt->loading_failed() && Noggit::Application::NoggitApplication::instance()->clientData()->version()
+      == BlizzardArchive::ClientVersion::FOREVER)
+    return false;
 
   return adt->GetVertex(x, z, V);
 }
@@ -1755,9 +1759,135 @@ void World::changeObjectsWithTerrain(glm::vec3 const& pos, float change, float r
   }
 }
 
-void World::changeTerrain(glm::vec3 const& pos, float change, float radius, int BrushType, float inner_radius)
+MapChunk* World::loadedForeverTerrainChunk(int x, int z) const
+{
+  if (x < 0 || z < 0 || x >= 64 * 16 || z >= 64 * 16) return nullptr;
+  auto* tile = mapIndex.getTile(TileIndex(x / 16, z / 16));
+  if (!tile || !tile->finishedLoading() || tile->loading_failed()) return nullptr;
+  return tile->getChunk(x % 16, z % 16);
+}
+
+void World::refreshForeverTerrainNormals(std::vector<MapChunk*> const& chunks) const
+{
+  std::unordered_set<MapChunk*> needs_normals;
+  for (auto const* chunk : chunks)
+  {
+    auto const x = static_cast<int>(chunk->mt->index.x) * 16 + chunk->px;
+    auto const z = static_cast<int>(chunk->mt->index.z) * 16 + chunk->py;
+    for (int dz = -1; dz <= 1; ++dz)
+      for (int dx = -1; dx <= 1; ++dx)
+        if (auto* neighbor = loadedForeverTerrainChunk(x + dx, z + dz))
+          needs_normals.insert(neighbor);
+  }
+  for (auto* chunk : needs_normals) recalc_norms(chunk);
+}
+
+bool World::applyForeverTerrainBrush(glm::vec3 const& pos, float radius,
+                                    std::function<std::optional<float>(glm::vec3 const&)> const& brush)
+{
+  if (!std::isfinite(pos.x) || !std::isfinite(pos.z) || !std::isfinite(radius) || radius <= 0.f) return true;
+
+  struct VertexEdit
+  {
+    glm::vec3 vertex;
+    std::array<std::pair<MapChunk*, unsigned>, 4> copies{};
+    unsigned count = 0;
+    std::optional<float> target;
+  };
+  constexpr int chunks_per_axis = 64 * 16;
+  constexpr int last_sample = chunks_per_axis * 16;
+  constexpr double half_cell = double(UNITSIZE) / 2;
+  auto const lower = [&](float center) {
+    return static_cast<int>(std::clamp(std::floor((double(center) - radius) / half_cell), 0.0, double(last_sample)));
+  };
+  auto const upper = [&](float center) {
+    return static_cast<int>(std::clamp(std::ceil((double(center) + radius) / half_cell), 0.0, double(last_sample)));
+  };
+  auto const first_x = lower(pos.x), last_x = upper(pos.x), last_z = upper(pos.z);
+  std::vector<VertexEdit> vertices;
+  std::unordered_set<MapChunk*> changed;
+  try
+  {
+    for (int z = lower(pos.z); z <= last_z; ++z)
+      for (int x = first_x + ((first_x ^ z) & 1); x <= last_x; x += 2)
+      {
+        // One planar point per logical sample, regardless of the rounded
+        // rendering coordinates stored in its different MCNK copies.
+        VertexEdit vertex{glm::vec3(static_cast<float>(x * half_cell), 0.f, static_cast<float>(z * half_cell))};
+        if (misc::dist(vertex.vertex, pos) >= radius) continue;
+        for (int cz = std::max(0, (z - 1) / 16); cz <= std::min(chunks_per_axis - 1, z / 16); ++cz)
+          for (int cx = std::max(0, (x - 1) / 16); cx <= std::min(chunks_per_axis - 1, x / 16); ++cx)
+          {
+            auto* chunk = loadedForeverTerrainChunk(cx, cz);
+            if (!chunk)
+            {
+              auto const index = TileIndex(cx / 16, cz / 16);
+              if (!mapIndex.hasTile(index)) continue;
+              if (auto* tile = mapIndex.loadTile(index)) tile->wait_until_loaded();
+              chunk = loadedForeverTerrainChunk(cx, cz);
+              if (!chunk)
+                throw std::runtime_error("Could not load terrain tile " + std::to_string(index.x)
+                                         + "," + std::to_string(index.z) + ".");
+            }
+            auto const row = z - 16 * cz;
+            auto const sample = static_cast<unsigned>(17 * (row / 2) + (row % 2 ? 9 : 0) + (x - 16 * cx) / 2);
+            vertex.copies.at(vertex.count++) = {chunk, sample};
+          }
+        if (!vertex.count) continue;
+        auto const [owner, sample] = vertex.copies.front();
+        vertex.vertex.y = owner->mVertices[sample].y;
+        vertices.push_back(vertex);
+      }
+
+    // Keep the whole pre-stamp terrain available to every brush proposal.
+    // Blur can sample other vertices here without reading any of its own work.
+    for (auto& vertex : vertices)
+    {
+      auto const target = brush(vertex.vertex);
+      if (!target || *target == vertex.vertex.y) continue;
+      if (!std::isfinite(*target)) throw std::runtime_error("The brush produced a non-finite terrain height.");
+      vertex.target = target;
+      for (unsigned copy = 0; copy < vertex.count; ++copy)
+      {
+        auto const [chunk, sample] = vertex.copies[copy];
+        if (chunk->mVertices[sample].y != *target) changed.insert(chunk);
+      }
+    }
+  }
+  catch (std::exception const& error)
+  {
+    LogError << "[Forever terrain] Brush step could not be applied. " << error.what() << std::endl;
+    return false;
+  }
+
+  auto* action = NOGGIT_CUR_ACTION;
+  for (auto* chunk : changed) action->registerChunkTerrainChange(chunk);
+  for (auto const& vertex : vertices)
+    if (vertex.target)
+      for (unsigned copy = 0; copy < vertex.count; ++copy)
+      {
+        auto const [chunk, sample] = vertex.copies[copy];
+        chunk->mVertices[sample].y = *vertex.target;
+      }
+  for (auto* chunk : changed) chunk->registerChunkUpdate(ChunkUpdateFlags::VERTEX);
+  refreshForeverTerrainNormals(std::vector<MapChunk*>(changed.begin(), changed.end()));
+  return true;
+}
+
+bool World::changeTerrain(glm::vec3 const& pos, float change, float radius, int BrushType, float inner_radius)
 {
   ZoneScoped;
+
+  bool const is_forever = Noggit::Application::NoggitApplication::instance()->clientData()->version()
+    == BlizzardArchive::ClientVersion::FOREVER;
+  if (is_forever)
+  {
+    return applyForeverTerrainBrush(pos, radius, [&](glm::vec3 const& vertex) -> std::optional<float> {
+      float delta = change;
+      if (!MapChunk::changeTerrainProcessVertex(pos, vertex, delta, radius, inner_radius, BrushType)) return std::nullopt;
+      return vertex.y + delta;
+    });
+  }
 
   for_all_chunks_in_range
     ( pos, radius
@@ -1771,6 +1901,7 @@ void World::changeTerrain(glm::vec3 const& pos, float change, float radius, int 
         recalc_norms (chunk);
       }
     );
+  return true;
 }
 
 std::vector<selected_object_type> World::getObjectsInRange(glm::vec3 const& pos, float radius, bool ignore_height, bool iter_wmos_, bool iter_m2s)
@@ -1834,6 +1965,17 @@ std::vector<selected_object_type> World::getObjectsInRange(glm::vec3 const& pos,
 void World::flattenTerrain(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode, const glm::vec3& origin, math::degrees angle, math::degrees orientation)
 {
   ZoneScoped;
+
+  bool const is_forever = Noggit::Application::NoggitApplication::instance()->clientData()->version()
+    == BlizzardArchive::ClientVersion::FOREVER;
+  if (is_forever)
+  {
+    applyForeverTerrainBrush(pos, radius, [&](glm::vec3 const& vertex) {
+      return MapChunk::flattenHeightAt(vertex, pos, remain, radius, BrushType, mode, origin, angle, orientation);
+    });
+    return;
+  }
+
   for_all_chunks_in_range
     ( pos, radius
     , [&] (MapChunk* chunk)
@@ -1872,23 +2014,23 @@ std::vector<std::pair<SceneObject*, float>> World::getObjectsGroundDistance(glm:
 void World::blurTerrain(glm::vec3 const& pos, float remain, float radius, int BrushType, flatten_mode const& mode)
 {
   ZoneScoped;
+
+  bool const is_forever = Noggit::Application::NoggitApplication::instance()->clientData()->version()
+    == BlizzardArchive::ClientVersion::FOREVER;
+  if (is_forever)
+  {
+    applyForeverTerrainBrush(pos, radius, [&](glm::vec3 const& vertex) {
+      return MapChunk::blurHeightAt(vertex, pos, remain, radius, BrushType, mode, *this);
+    });
+    return;
+  }
+
   for_all_chunks_in_range
     ( pos, radius
     , [&] (MapChunk* chunk)
       {
         NOGGIT_CUR_ACTION->registerChunkTerrainChange(chunk);
-        return chunk->blurTerrain ( pos
-                                  , remain
-                                  , radius
-                                  , BrushType
-                                  , mode
-                                  /*, [this](float x, float z) -> std::optional<float>
-                                    {
-                                      glm::vec3 vec;
-                                      auto res (GetVertex (x, z, &vec));
-                                      return res ? std::optional<float>(vec.y) : std::nullopt;
-                                    }*/
-                                  );
+        return chunk->blurTerrain(pos, remain, radius, BrushType, mode);
       }
     , [this] (MapChunk* chunk)
       {

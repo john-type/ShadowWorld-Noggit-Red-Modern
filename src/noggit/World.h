@@ -9,6 +9,7 @@
 #include <noggit/world_tile_update_queue.hpp>
 #include <noggit/world_model_instances_storage.hpp>
 #include <noggit/ContextObject.hpp>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -215,7 +216,7 @@ public:
     void for_tile_at_force(const TileIndex& pos, Fun&&);
 
   void changeObjectsWithTerrain(glm::vec3 const& pos, float change, float radius, int BrushType, float inner_radius, bool iter_wmos_ = true, bool iter_m2s = true);
-  void changeTerrain(glm::vec3 const& pos, float change, float radius, int BrushType, float inner_radius);
+  bool changeTerrain(glm::vec3 const& pos, float change, float radius, int BrushType, float inner_radius);
   std::vector<selected_object_type> getObjectsInRange(glm::vec3 const& pos, float radius, bool ignore_height = true, bool iter_wmos_ = true, bool iter_m2s = true);
   void changeShader(glm::vec3 const& pos, glm::vec4 const& color, float change, float radius, bool editMode);
   void stampShader(glm::vec3 const& pos, glm::vec4 const& color, float change, float radius, bool editMode, QImage* img, bool paint, bool use_image_colors);
@@ -399,6 +400,7 @@ public:
   glm::vec3 const& vertexCenter();
 
   void recalc_norms (MapChunk*, bool explicit_edit = false) const;
+  void refreshForeverTerrainNormals(std::vector<MapChunk*> const& chunks) const;
 
   Noggit::VertexSelectionCache getVertexSelectionCache();
   void setVertexSelectionCache(Noggit::VertexSelectionCache& cache);
@@ -428,6 +430,10 @@ public:
   void clear_selection_groups();
 
 private:
+  bool applyForeverTerrainBrush(glm::vec3 const& pos, float radius,
+                               std::function<std::optional<float>(glm::vec3 const&)> const& brush);
+  MapChunk* loadedForeverTerrainChunk(int x, int z) const;
+
   bool is_point_occluded_by_terrain(const glm::vec3& point
     , const glm::mat4x4& view
     , const glm::mat4& VPmatrix

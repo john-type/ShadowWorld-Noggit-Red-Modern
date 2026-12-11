@@ -82,6 +82,7 @@ if(Python3_Interpreter_FOUND)
     if(EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_${tile}_tex0.adt"
         AND EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_${tile}_obj0.adt"
         AND EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_${tile}_obj1.adt")
+      list(APPEND forever_wet_save_tiles "${tile}")
       set(test_suffix "_${tile}")
       if(tile STREQUAL "31_27")
         set(test_suffix "")
@@ -97,6 +98,10 @@ if(Python3_Interpreter_FOUND)
       message(STATUS "Full wet export regression also needs azeroth_${tile} TEX0, OBJ0, and OBJ1 assets.")
     endif()
   endforeach()
+  if("31_26" IN_LIST forever_wet_save_tiles AND "32_26" IN_LIST forever_wet_save_tiles)
+    add_test(NAME forever_native_shared_vertex_save_71037
+      COMMAND forever_native_save --paired-seam "${NOGGIT_FOREVER_WET_FIXTURE_DIR}")
+  endif()
   set(save_modes_source "${CMAKE_CURRENT_BINARY_DIR}/forever-save-modes-regression.cpp")
   set(save_modes_tool "${CMAKE_CURRENT_LIST_DIR}/../tools/prepare-forever-save-modes-regression.py")
   add_custom_command(OUTPUT "${save_modes_source}"
@@ -106,6 +111,8 @@ if(Python3_Interpreter_FOUND)
       "${NOGGIT_SOURCE}/noggit/Action.cpp" "${NOGGIT_SOURCE}/noggit/Alphamap.cpp"
       "${NOGGIT_SOURCE}/noggit/MapChunk.cpp" "${NOGGIT_SOURCE}/noggit/MapChunk.h"
       "${NOGGIT_SOURCE}/noggit/MapTile.cpp" "${NOGGIT_SOURCE}/noggit/MapTileModern.cpp"
+      "${NOGGIT_SOURCE}/noggit/Misc.cpp"
+      "${NOGGIT_SOURCE}/noggit/World.cpp" "${NOGGIT_SOURCE}/noggit/World.inl"
       "${NOGGIT_SOURCE}/noggit/rendering/TileRender.cpp" "${NOGGIT_SOURCE}/noggit/texture_set.cpp"
       "${CMAKE_CURRENT_LIST_DIR}/forever-save-modes-regression.inc"
     VERBATIM)

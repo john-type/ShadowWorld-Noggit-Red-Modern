@@ -29,15 +29,31 @@ def main():
     tile = read("MapTile.cpp")
     modern = read("MapTileModern.cpp")
     alpha = read("Alphamap.cpp")
-    action = read("Action.cpp").split("void Noggit::Action::undo(bool redo)", 1)[1]
+    action = read("Action.cpp")
+    world = read("World.cpp")
     render = extract(
         read("rendering/TileRender.cpp"),
         "    // grow the alphamap array",
         "\n    for (int i = 0; i < 256; ++i)\n    {\n      int chunk_x",
     )
-    undo = extract(
-        action, "  if (_flags & ActionFlags::eCHUNKS_TERRAIN)", "  if (_flags & ActionFlags::eCHUNKS_TEXTURE)"
+    def action_block(name):
+        return extract(
+            action.split(f"void Noggit::Action::{name}", 1)[1],
+            "  if (_flags & ActionFlags::eCHUNKS_TERRAIN)",
+            "  if (_flags & ActionFlags::eCHUNKS_TEXTURE)",
+        )
+
+    undo = action_block("undo(bool redo)")
+    finish = action_block("finish()")
+    register_action = extract(
+        action, "void Noggit::Action::registerChunkTerrainChange(", "void Noggit::Action::registerChunkTextureChange("
+    ).replace("Noggit::Action::", "TerrainActionFixture::", 1)
+    terrain_ranges = extract(
+        read("World.inl"),
+        "template<typename Fun>\nbool World::for_all_chunks_in_range",
+        "template<typename Fun>\nbool World::for_all_chunks_in_rect",
     )
+    distances = extract(read("Misc.cpp"), "  float dist(float x1", "  float getShortestDist(glm::vec3 const&")
     track_normals = extract(
         chunk, "  if (_saved_heights && !explicit_edit)", "void MapChunk::updateNormalsData()"
     )
@@ -54,6 +70,17 @@ def main():
         extract(index, "bool MapIndex::saveall ", "void MapIndex::save()"),
         extract(index, "bool MapIndex::saveTile(", "bool MapIndex::hasAGlobalWMO()"),
         extract(index, "void MapIndex::setChanged(const TileIndex&", "void MapIndex::unsetChanged("),
+        f"\nnamespace misc\n{{\n{distances}}}\n",
+        extract(tile, "std::vector<MapChunk*> MapTile::chunks_in_range", "std::vector<MapChunk*> MapTile::chunks_in_rect"),
+        extract(tile, "bool MapTile::GetVertex(", "void MapTile::getVertexInternal("),
+        terrain_ranges,
+        extract(world, "bool World::GetVertex(", "void World::changeShader("),
+        extract(world, "MapChunk* World::loadedForeverTerrainChunk(", "std::vector<selected_object_type> World::getObjectsInRange("),
+        extract(world, "void World::flattenTerrain(", "std::vector<std::pair<SceneObject*, float>> World::getObjectsGroundDistance("),
+        extract(world, "void World::blurTerrain(", "void World::recalc_norms "),
+        extract(chunk, "bool MapChunk::GetVertex(", "void MapChunk::getVertexInternal("),
+        extract(chunk, "bool MapChunk::changeTerrain(", "bool MapChunk::ChangeMCCV("),
+        extract(chunk, "bool MapChunk::flattenTerrain(", "auto MapChunk::stamp("),
         extract(chunk, "int MapChunk::addTexture(", "bool MapChunk::switchTexture("),
         extract(chunk, "void MapChunk::requeueChunkUpdate(", "bool MapChunk::doodadMappingNeedsUpdate()"),
         chunk[chunk.index("void MapChunk::endChunkUpdates()"):],
@@ -67,6 +94,8 @@ def main():
         f"\nvoid MapChunk::recordCalculatedNormals(bool explicit_edit)\n{{\n{track_normals}",
         f"\nvoid TerrainRenderFixture::ensureAlphaStorage()\n{{\n{render}\n}}\n",
         f"\nvoid TerrainActionFixture::apply(bool redo)\n{{\n{undo}\n}}\n",
+        f"\nvoid TerrainActionFixture::finish()\n{{\n{finish}\n}}\n",
+        register_action,
     )
     args.output.write_text("".join((declarations, *methods, tests)), encoding="utf-8")
 

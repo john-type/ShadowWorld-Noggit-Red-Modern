@@ -576,11 +576,12 @@ namespace
               "Dry edit missed its LOD sample or changed another grid sample.");
   }
 
-  void checkWetFixtureDryEdit(Bytes const& root_bytes, Bytes const& original, unsigned x, unsigned y)
+  void checkWetFixtureDryEdit(Bytes const& root_bytes, Bytes const& original, unsigned x, unsigned y,
+                              float delta = 1.f)
   {
     auto const inspection = TerrainLodUpdater::inspectReference(root_bytes, original);
     require(inspection.usable && inspection.unique_layout.has_value(), "Wet fixture orientation is uncertain.");
-    auto const edited = adjustFixtureCenter(root_bytes, x, y, 1.f);
+    auto const edited = adjustFixtureCenter(root_bytes, x, y, delta);
     auto const updated = TerrainLodUpdater::update(root_bytes, original, edited, nullptr, false, true);
     checkOneLodSample(original, updated, *inspection.unique_layout, x, y);
     require(nonTerrainLod(updated) == nonTerrainLod(original),
@@ -589,7 +590,7 @@ namespace
     require(TerrainLodUpdater::update(edited, updated, edited, nullptr, false, true) == updated,
             "Reopened wet fixture changed on a no-edit save.");
 
-    auto const second_edit = adjustFixtureCenter(edited, x + 1, y, 1.f);
+    auto const second_edit = adjustFixtureCenter(edited, x + 1, y, delta);
     auto const second_save = TerrainLodUpdater::update(edited, updated, second_edit, nullptr, false, true);
     checkOneLodSample(updated, second_save, *inspection.unique_layout, x + 1, y);
     require(nonTerrainLod(second_save) == nonTerrainLod(original),
@@ -634,11 +635,9 @@ namespace
     return sample.base + fixtureFloat(root_bytes, sample.offset);
   }
 
-  void checkWetFixtureRefusal(Bytes const& native_root, Bytes const& native_lod,
-                              unsigned x, unsigned y, float delta,
-                              std::string_view reason = "Terrain edit intersects native liquid coverage or its shoreline buffer")
+  void checkTerrainRefusal(Bytes const& native_root, Bytes const& native_lod,
+                           Bytes const& edited, std::string_view reason)
   {
-    auto const edited = adjustFixtureCenter(native_root, x, y, delta);
     try
     {
       (void)TerrainLodUpdater::update(native_root, native_lod, edited, nullptr, false, true);
@@ -650,7 +649,95 @@ namespace
         throw std::runtime_error("Wrong wet edit diagnostic: " + std::string(message));
       return;
     }
-    throw std::runtime_error("Terrain change requiring native liquid regeneration was accepted.");
+    throw std::runtime_error("Terrain change was accepted instead of: " + std::string(reason));
+  }
+
+  void checkWetFixtureRefusal(Bytes const& native_root, Bytes const& native_lod,
+                              unsigned x, unsigned y, float delta,
+                              std::string_view reason = "Terrain edit intersects native liquid coverage or its shoreline buffer")
+  {
+    checkTerrainRefusal(native_root, native_lod, adjustFixtureCenter(native_root, x, y, delta), reason);
+  }
+
+  std::uint8_t fixtureRleValue(Bytes const& bytes, std::size_t cursor, std::size_t length, std::size_t index)
+  {
+    auto const end = cursor + length;
+    require(end <= bytes.size(), "Fixture MLLD stream is out of bounds.");
+    while (cursor < end)
+    {
+      require(end - cursor >= 2, "Fixture MLLD control is truncated.");
+      auto const control = std::uint16_t(bytes[cursor]) * 256 + bytes[cursor + 1];
+      cursor += 2;
+      auto const count = static_cast<std::size_t>(control & 0x7FFFu);
+      auto const stored = (control & 0x8000u) ? std::size_t{1} : count;
+      require(count && stored <= end - cursor, "Invalid fixture MLLD run.");
+      if (index < count)
+        return bytes[cursor + (stored == 1 ? 0 : index)];
+      index -= count;
+      cursor += stored;
+    }
+    throw std::runtime_error("Fixture MLLD did not cover the tested cell.");
+  }
+
+  void checkNorthOceanDryCellEvidence(Bytes const& native_root, Bytes const& native_lod)
+  {
+    constexpr unsigned x = 17, y = 33;
+    require(!fixtureWater(native_root, x, y) && !fixtureWater(native_root, x, y - 1)
+         && fixtureWater(native_root, x, y - 2).has_value(),
+            "Stock north-ocean shoreline no longer matches its test cells.");
+    auto const mh2o_entry = body_offset(native_root, "MH2O") + ((y / 8) * 16 + (x / 8)) * 12;
+    require(get(native_root, mh2o_entry + 8) == 0, "The reported dry MCNK gained native liquid attributes.");
+    auto const sample = fixtureCellCenter(native_root, x, y);
+    for (unsigned vertex : {0, 1, 9, 17, 18})
+      require(sample.base + fixtureFloat(native_root, sample.offset + 4 * vertex - 36) > 0.f,
+              "The reported dry cell contains stock terrain at or below sea level.");
+
+    auto const malp = body_offset(native_lod, "MALP");
+    require(get(native_lod, malp) == (38u << 24 | 128u << 16)
+         && get(native_lod, malp + 4) == (42u << 16 | 1250u)
+         && fixtureFloat(native_lod, malp + 16) == 0.f && fixtureFloat(native_lod, malp + 20) == 0.f,
+            "Expected cell 17,33 to be inside the stock ocean's zero-height MALP rectangle.");
+
+    constexpr auto cell = y * 128 + x;
+    auto const mlld = body_offset(native_lod, "MLLD");
+    auto const lengths = get(native_lod, mlld + 4);
+    auto const depth_bytes = lengths & 0xFFFFu;
+    require(fixtureRleValue(native_lod, mlld + 12, depth_bytes, cell) == 0
+         && !(fixtureRleValue(native_lod, mlld + 12 + depth_bytes, lengths >> 16, cell / 8) & (1u << (cell % 8))),
+            "The reported dry cell has stock depth or visibility in MLLD.");
+    constexpr std::array distance{0xBC00u, 0xC000u, 0xC200u}; // Half-float -1, -2, and -3.
+    auto const neighborhood = body_offset(native_lod, "MASD") + 8 * ((y + 1) * 132 + x + 1);
+    for (unsigned dx : {0, 1, 2})
+      for (unsigned dy : {0, 1, 2})
+      {
+        auto const raster = neighborhood + 8 * (dy * 132 + dx);
+        require(get(native_lod, raster) == (0x42480000u | distance[dy]) && get(native_lod, raster + 4) == 0,
+                "The reported dry cell's stock MASD neighborhood should encode distances -1/-2/-3 and zero depth.");
+      }
+
+    checkWetFixtureDryEdit(native_root, native_lod, x, y, 0.25f);
+    checkWetFixtureDryEdit(native_root, native_lod, x, y, -0.25f);
+    checkWetFixtureRefusal(native_root, native_lod, x, y, -4.f,
+                            "Terrain edit in a dry native ocean patch reaches its liquid plane at cell");
+    checkWetFixtureRefusal(native_root, native_lod, x, y - 1, 0.25f);
+
+    auto lacking_dry_evidence = native_lod;
+    // Keep the center and the other eight samples unchanged. The upper-left
+    // sample lies outside the earlier forward-only 2x2 candidate.
+    put(lacking_dry_evidence, neighborhood, 0x42480000);
+    checkWetFixtureRefusal(native_root, lacking_dry_evidence, x, y, 0.25f);
+
+    auto unverified_ocean_height = native_lod;
+    putf(unverified_ocean_height, malp + 20, 1.f);
+    checkWetFixtureRefusal(native_root, unverified_ocean_height, x, y, 0.25f);
+
+    auto outer_vertex_edit = native_root;
+    auto const southeast_corner = fixtureCellCenter(native_root, x + 1, y + 1).offset - 36;
+    putf(outer_vertex_edit, southeast_corner, fixtureFloat(native_root, southeast_corner) + 1.f);
+    checkTerrainRefusal(native_root, native_lod, outer_vertex_edit,
+                        "Terrain LOD changes would reach native liquid coverage or its shoreline buffer.");
+    checkWetFixtureRefusal(native_root, native_lod, x, y, 10.f,
+                           "Terrain LOD changes would reach native liquid coverage or its shoreline buffer.");
   }
 
   void synthetic_wet_terrain_test()
@@ -709,9 +796,8 @@ namespace
                            "Terrain LOD changes would reach native liquid coverage or its shoreline buffer.");
   }
 
-  void native_wet_fixture(std::filesystem::path const& directory, std::string_view row)
+  void native_wet_fixture(std::filesystem::path const& directory, Noggit::Tests::WetTileFixture const& fixture)
   {
-    auto const& fixture = Noggit::Tests::wetTileFixture(row);
     auto const native_root = read(directory / fixture.rootName());
     auto const native_lod = read(directory / fixture.lodName());
     require(native_root.size() == fixture.root_size && native_lod.size() == fixture.lod_size,
@@ -736,7 +822,9 @@ namespace
     require(wet && wet->type == fixture.water_type && wet->object == fixture.water_object && bed < wet->base_height,
             "The expected stock liquid layer no longer covers the tested water cell.");
     checkWetFixtureRefusal(native_root, native_lod, wet_x, wet_y, fixture.water_edit);
-    if (fixture.row != "27")
+    if (fixture.tile == "32_26")
+      checkNorthOceanDryCellEvidence(native_root, native_lod);
+    if (fixture.tile != "31_27")
     {
       require(bed + fixture.water_edit < wet->base_height, "The regional edit should remain submerged.");
       return;
@@ -1135,9 +1223,9 @@ int main(int argc, char** argv)
   {
     if ((argc == 3 || argc == 4) && std::string_view{argv[1]} == "--forever-wet")
     {
-      auto const row = argc == 4 ? std::string_view{argv[3]} : std::string_view{"27"};
-      native_wet_fixture(argv[2], row);
-      std::cout << "PASS: stock Forever 71037 Azeroth 31," << row << " wet-tile terrain preservation.\n";
+      auto const& fixture = Noggit::Tests::wetTileFixture(argc == 4 ? argv[3] : "31_27");
+      native_wet_fixture(argv[2], fixture);
+      std::cout << "PASS: stock Forever 71037 Azeroth " << fixture.displayName() << " wet-tile terrain preservation.\n";
       return 0;
     }
     reference_tests();

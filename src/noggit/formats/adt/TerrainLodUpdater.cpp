@@ -247,12 +247,17 @@ namespace Noggit::Formats::ADT
       return result;
     }
 
-    LiquidFootprint verify_liquid_clearance(LiquidFootprint const& footprint,
-                                            Heights const& before, Heights const& after,
-                                            unsigned layout_candidates)
+    bool above_native_ocean(float height)
     {
-      LiquidFootprint protected_lod;
-      if (footprint.none()) return protected_lod;
+      return height > 0.001f;
+    }
+
+    ForeverLiquid::TerrainProtection verify_liquid_clearance(ForeverLiquid::TerrainProtection const& protection,
+                                                            Heights const& before, Heights const& after,
+                                                            unsigned layout_candidates)
+    {
+      ForeverLiquid::TerrainProtection lod;
+      if (protection.protectedCells.none() && protection.dryOceanCells.none()) return lod;
 
       for (int y = 0; y < 128; ++y)
         for (int x = 0; x < 128; ++x)
@@ -260,35 +265,50 @@ namespace Noggit::Formats::ADT
           // MASD's shared apron can depend on samples up to two cells
           // inside a neighboring tile. We have only this tile's backing files.
           bool const border = x < 2 || y < 2 || x >= 126 || y >= 126;
-          bool const covered = footprint.test(y * 128 + x);
-          if (!border && !covered) continue;
+          auto const cell = y * 128 + x;
+          bool const covered = protection.protectedCells.test(cell);
+          bool const dry_ocean = protection.dryOceanCells.test(cell);
+          if (!border && !covered && !dry_ocean) continue;
 
           auto const chunk = (y / 8) * 16 + x / 8;
           auto const vertex = (y % 8) * 17 + x % 8;
-          for (int offset : {0, 1, 9, 17, 18})
-            if (before[chunk][vertex + offset] != after[chunk][vertex + offset])
-            {
-              if (!covered)
-                throw std::runtime_error("Terrain edit reaches the shared border of a native liquid tile. "
-                                         "Neighboring liquid data cannot be verified for this edit.");
+          constexpr std::array offsets{0, 1, 9, 17, 18};
+          if (std::any_of(offsets.begin(), offsets.end(), [&](int offset) {
+                return before[chunk][vertex + offset] != after[chunk][vertex + offset];
+              }))
+          {
+            if (covered)
               throw std::runtime_error("Terrain edit intersects native liquid coverage or its shoreline buffer "
                                        "at cell " + std::to_string(x) + "," + std::to_string(y)
                                        + ". Rebuilding native liquid depth or visibility is unsupported.");
-            }
+            if (border)
+              throw std::runtime_error("Terrain edit reaches the shared border of a native liquid tile. "
+                                       "Neighboring liquid data cannot be verified for this edit.");
+            // ROOT's four triangles interpolate these five vertices. If
+            // both complete surfaces stay above the flat ocean, the edit
+            // cannot introduce a depth sample or move a water intersection.
+            if (!std::all_of(offsets.begin(), offsets.end(), [&](int offset) {
+                  return above_native_ocean(before[chunk][vertex + offset])
+                      && above_native_ocean(after[chunk][vertex + offset]);
+                }))
+              throw std::runtime_error("Terrain edit in a dry native ocean patch reaches its liquid plane "
+                                       "at cell " + std::to_string(x) + "," + std::to_string(y)
+                                       + ". Rebuilding native liquid depth or visibility is unsupported.");
+          }
 
           // The shared apron above guards ROOT samples taken from neighboring
           // tiles. Only the liquid footprint matters for this tile's far mesh.
-          if (!covered) continue;
+          if (!covered && !dry_ocean) continue;
           for (unsigned layout = 0; layout < 4; ++layout)
           {
             if (!(layout_candidates & (1u << layout))) continue;
             int gx = x, gy = y;
             if (layout & 1) { gx = 127 - gx; gy = 127 - gy; }
             if (layout & 2) std::swap(gx, gy);
-            protected_lod.set(gy * 128 + gx);
+            (covered ? lod.protectedCells : lod.dryOceanCells).set(gy * 128 + gx);
           }
         }
-      return protected_lod;
+      return lod;
     }
 
     bool crosses_liquid(std::array<GridPoint, 3> const& triangle, LiquidFootprint const& footprint)
@@ -323,9 +343,10 @@ namespace Noggit::Formats::ADT
     }
 
     void verify_liquid_lod_clearance(Bytes const& original, LodSamples const& before,
-                                     Bytes const& updated, LiquidFootprint const& footprint)
+                                     Bytes const& updated, ForeverLiquid::TerrainProtection const& protection)
     {
-      if (footprint.none()) return;
+      bool const has_dry_ocean = protection.dryOceanCells.any();
+      if (!has_dry_ocean && protection.protectedCells.none()) return;
       auto const after = read_lod_samples(updated);
       auto read_triangles = [](Bytes const& lod, LodSamples const& samples, unsigned level) {
         auto const mlvi = required(samples.chunks, "MLVI");
@@ -362,24 +383,28 @@ namespace Noggit::Formats::ADT
           auto const v = triangle[i];
           points[i] = grid_point(v < grid_count ? v : samples.skirts.at(v - grid_count));
         }
-        if (crosses_liquid(points, footprint))
+        if (crosses_liquid(points, protection.protectedCells))
           throw std::runtime_error("Terrain LOD changes would reach native liquid coverage or its shoreline buffer. "
                                    "Rebuilding native liquid depth or visibility is unsupported.");
+        if (has_dry_ocean && !std::all_of(triangle.begin(), triangle.end(), [&](auto vertex) {
+              return above_native_ocean(samples.values[vertex]);
+            }) && crosses_liquid(points, protection.dryOceanCells))
+          throw std::runtime_error("Terrain LOD changes in a dry native ocean patch reach its liquid plane. "
+                                   "Rebuilding native liquid depth or visibility is unsupported.");
+      };
+      auto mesh_vertex_changed = [&](std::uint16_t v) {
+        return before.values[v] != after.values[v] ||
+          (v >= grid_count && before.skirts[v - grid_count] != after.skirts[v - grid_count]);
       };
       for (unsigned level = 0; level < 4; ++level)
       {
         auto const old_mesh = read_triangles(original, before, level);
         auto const new_mesh = read_triangles(updated, after, level);
         for (auto const& triangle : old_mesh)
-          if (!new_mesh.contains(triangle) || std::any_of(triangle.begin(), triangle.end(), [&](auto v) {
-                return before.values[v] != after.values[v] ||
-                  (v >= grid_count && before.skirts[v - grid_count] != after.skirts[v - grid_count]);
-              }))
+          if (!new_mesh.contains(triangle) || std::any_of(triangle.begin(), triangle.end(), mesh_vertex_changed))
             verify_triangle(before, triangle);
         for (auto const& triangle : new_mesh)
-          if (!old_mesh.contains(triangle) || std::any_of(triangle.begin(), triangle.end(), [&](auto v) {
-                return v >= grid_count && before.skirts[v - grid_count] != after.skirts[v - grid_count];
-              }))
+          if (!old_mesh.contains(triangle) || std::any_of(triangle.begin(), triangle.end(), mesh_vertex_changed))
             verify_triangle(after, triangle);
       }
     }
@@ -1175,7 +1200,7 @@ namespace Noggit::Formats::ADT
     }
     auto result = original_lod;
     std::vector<double> sample_deltas;
-    LiquidFootprint protected_liquid;
+    ForeverLiquid::TerrainProtection protected_liquid;
     bool shape_changed = false;
     if (preserve_native_samples)
     {

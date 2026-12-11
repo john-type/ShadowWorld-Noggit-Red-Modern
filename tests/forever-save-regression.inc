@@ -397,11 +397,10 @@ namespace
     check(batch.files == preserved, "An unverified terrain edit disturbed earlier validated texture output");
   }
 
-  void checkWetTileSave(std::filesystem::path const& directory, std::string_view row)
+  void checkWetTileSave(std::filesystem::path const& directory, Noggit::Tests::WetTileFixture const& fixture)
   {
     constexpr auto root_part = ShadowlandsADTPart::Root;
     constexpr auto lod_part = ShadowlandsADTPart::Lod;
-    auto const& fixture = Noggit::Tests::wetTileFixture(row);
     auto const backing = nativeFixture(directory, fixture.rootName());
     auto const& original_root = backing.part(root_part).bytes;
     auto const& original_lod = backing.part(lod_part).bytes;
@@ -443,37 +442,50 @@ namespace
     check(!saveNative(backing, {}, options) && batch.files == prior && published.empty(),
           "Reviewing a wet tile staged content");
 
-    // A dry cell far from the water on this exact wet tile supports native height-only output.
-    auto const [dry_x, dry_y] = fixture.dry_cell;
-    auto const dry_edit = canonicalCenter(options, dry_x, dry_y, 1.f);
-    check(saveNative(backing, dry_edit, options) && published.empty() && horizon_calls == 1,
-          "Dry edit failed or published part of the wet tile before validation");
     auto const expected_root_path = backing.source.paths[part_index(root_part)];
     auto const expected_lod_path = backing.source.paths[part_index(lod_part)];
-    check(batch.files.size() == 4 && batch.files[0] == prior[0]
+    auto const check_dry_save = [&](unsigned x, unsigned y, float delta)
+    {
+      auto const calls_before = horizon_calls;
+      auto const dry_edit = canonicalCenter(options, x, y, delta);
+      check(saveNative(backing, dry_edit, options) && published.empty() && horizon_calls == calls_before + 1,
+            "Dry edit failed or published part of the wet tile before validation");
+      check(batch.files.size() == 4 && batch.files[0] == prior[0]
           && batch.files[1] == ForeverSaveOptions::HorizonFiles::value_type{"azeroth.wdl", {18}}
           && batch.files[2].first == expected_root_path && batch.files[3].first == expected_lod_path,
-          "Dry edit staged files beyond ROOT, terrain LOD, and the controlled horizon");
+            "Dry edit staged files beyond ROOT, terrain LOD, and the controlled horizon");
 
-    auto expected_root = original_root;
-    auto const dry_root = Terrain::parse(root_cells.at((dry_y / 8) * 16 + dry_x / 8).subspan(sizeof(MapChunkHeader)));
-    auto const* heights = Terrain::find(dry_root, Terrain::tag("MCVT"));
-    check(heights && heights->body.size() == 580, "Dry fixture cell lacks an authored height grid");
-    auto const sample = heights->body.data() + (17 * (dry_y % 8) + 9 + dry_x % 8) * sizeof(float);
-    float raised;
-    std::memcpy(&raised, sample, sizeof(raised));
-    raised += 1.f;
-    std::memcpy(expected_root.data() + (sample - original_root.data()), &raised, sizeof(raised));
-    check(batch.files[2].second == expected_root, "Dry edit changed unrelated ROOT data, including possible water");
-    check(batch.files[3].second != original_lod
+      auto expected_root = original_root;
+      auto const dry_root = Terrain::parse(root_cells.at((y / 8) * 16 + x / 8).subspan(sizeof(MapChunkHeader)));
+      auto const* heights = Terrain::find(dry_root, Terrain::tag("MCVT"));
+      check(heights && heights->body.size() == 580, "Dry fixture cell lacks an authored height grid");
+      auto const sample = heights->body.data() + (17 * (y % 8) + 9 + x % 8) * sizeof(float);
+      float changed;
+      std::memcpy(&changed, sample, sizeof(changed));
+      changed += delta;
+      std::memcpy(expected_root.data() + (sample - original_root.data()), &changed, sizeof(changed));
+      check(batch.files[2].second == expected_root, "Dry edit changed unrelated ROOT data, including possible water");
+      check(batch.files[3].second != original_lod
           && nonTerrainLod(batch.files[3].second) == nonTerrainLod(original_lod),
-          "Dry edit changed native wet LOD data or failed to update terrain LOD");
+            "Dry edit changed native wet LOD data or failed to update terrain LOD");
+    };
+
+    auto const [dry_x, dry_y] = fixture.dry_cell;
+    check_dry_save(dry_x, dry_y, 1.f);
+    if (fixture.tile == "32_26")
+      check_dry_save(17, 33, 0.25f);
 
     auto const after_dry = batch.files;
+    auto const dry_horizon_calls = horizon_calls;
     auto const [wet_x, wet_y] = fixture.water_cell;
     auto const wet_edit = canonicalCenter(options, wet_x, wet_y, fixture.water_edit);
     expectFailure(backing, wet_edit, options, "Terrain edit intersects native liquid coverage or its shoreline buffer");
-    check(published.empty() && batch.files == after_dry && horizon_calls == 1,
+    if (fixture.tile == "32_26")
+    {
+      auto const flooded_edit = canonicalCenter(options, 17, 33, -4.f);
+      expectFailure(backing, flooded_edit, options, "Terrain edit in a dry native ocean patch reaches its liquid plane at cell");
+    }
+    check(published.empty() && batch.files == after_dry && horizon_calls == dry_horizon_calls,
           "An unsupported liquid edit touched earlier staged files or the horizon");
     checkUnrelatedLiquidSave(backing, fixture);
   }
@@ -485,12 +497,12 @@ int verifyNativeSave(int count, char** args)
   {
     if ((count == 3 || count == 4) && std::string_view{args[1]} == "--forever-wet")
     {
-      auto const row = count == 4 ? std::string_view{args[3]} : std::string_view{"27"};
-      checkWetTileSave(args[2], row);
-      std::cout << "Forever wet tile save integration passed on exact 71037 assets for Azeroth 31," << row << '\n';
+      auto const& fixture = Noggit::Tests::wetTileFixture(count == 4 ? args[3] : "31_27");
+      checkWetTileSave(args[2], fixture);
+      std::cout << "Forever wet tile save integration passed on exact 71037 assets for Azeroth " << fixture.displayName() << '\n';
       return 0;
     }
-    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or forever_save --forever-wet directory [26|27|30]");
+    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or forever_save --forever-wet directory [31_26|31_27|31_30|32_26]");
     checkNativeSave(nativeFixture({}), false);
     if (count == 2)
       checkNativeSave(nativeFixture(args[1]), true);

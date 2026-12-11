@@ -21,8 +21,16 @@ namespace Noggit::Formats::ADT::ForeverLiquid
   using Bytes = RetailLiquid::Bytes;
   using LiquidKey = std::pair<unsigned, unsigned>;
 
+  struct TerrainProtection
+  {
+    Footprint protectedCells;
+    Footprint dryOceanCells;
+  };
+
   namespace detail
   {
+    constexpr LiquidKey nativeOcean{1250, 42};
+
     inline Bytes const* section(std::vector<RetailLiquid::Chunk> const& chunks, char const* name)
     {
       Bytes const* found = nullptr;
@@ -40,6 +48,7 @@ namespace Noggit::Formats::ADT::ForeverLiquid
       std::map<LiquidKey, Footprint> layers;
       Footprint active;
       Footprint attributes;
+      bool flatSeaLevelOcean = true;
     };
 
     inline bool knownObjectLayout(LiquidKey const& key)
@@ -112,13 +121,19 @@ namespace Noggit::Formats::ADT::ForeverLiquid
           auto mask = word(data, position + 16);
           auto vertices = word(data, position + 20);
           auto samples = (width + 1) * (height + 1);
+          bool const ocean = LiquidKey{type, objectOrFormat} == nativeOcean;
+          if (ocean && (minimum != 0.f || maximum != 0.f || !vertices))
+            result.flatSeaLevelOcean = false;
           if (mask) checkRange(mask, (width * height + 7) / 8);
           if (vertices)
           {
             checkRange(vertices, samples * stride[format]);
             if (format != 2)
               for (unsigned sample = 0; sample < samples; ++sample)
-                (void)RetailLiquid::real(data, vertices + sample * 4);
+              {
+                auto const height = RetailLiquid::real(data, vertices + sample * 4);
+                if (ocean && height != 0.f) result.flatSeaLevelOcean = false;
+              }
           }
           auto& cells = result.layers[{type, objectOrFormat >= 42 ? objectOrFormat : 0}];
           for (unsigned bit = 0; bit < width * height; ++bit)
@@ -195,10 +210,14 @@ namespace Noggit::Formats::ADT::ForeverLiquid
       return result;
     }
 
-    inline Footprint readPatches(Bytes const& raster, Bytes const& patches, RootFootprint const& root)
+    struct PatchFootprint
     {
-      // Protect the whole native MALP rectangle, including dry cells inside
-      // it. The opaque paired MASD raster is retained byte-for-byte.
+      Footprint ocean;
+      Footprint other;
+    };
+
+    inline PatchFootprint readPatches(Bytes const& raster, Bytes const& patches, RootFootprint const& root)
+    {
       constexpr unsigned patchSize = 32;
       if (raster.size() != 132 * 132 * 8 || patches.empty() || patches.size() % patchSize
           || patches.size() / patchSize > 256)
@@ -207,7 +226,7 @@ namespace Noggit::Formats::ADT::ForeverLiquid
         if ((RetailLiquid::word(raster, offset, 2) & 0x7c00u) == 0x7c00u)
           throw std::runtime_error("Non-finite Forever MASD half-float value");
       std::map<LiquidKey, Footprint> protectedLayers;
-      Footprint result;
+      PatchFootprint result;
       for (std::size_t offset = 0; offset < patches.size(); offset += patchSize)
       {
         unsigned x0 = patches[offset], y0 = patches[offset + 1];
@@ -220,11 +239,13 @@ namespace Noggit::Formats::ADT::ForeverLiquid
             || !root.layers.contains(key))
           throw std::runtime_error("Unverified Forever MALP bounds or liquid");
         auto& layer = protectedLayers[key];
+        bool const ocean = key == nativeOcean && root.flatSeaLevelOcean && minimum == 0.f && maximum == 0.f;
         for (unsigned y = y0; y < y1; ++y)
           for (unsigned x = x0; x < x1; ++x)
           {
-            layer.set(y * side + x);
-            result.set(y * side + x);
+            auto const cell = y * side + x;
+            layer.set(cell);
+            (ocean ? result.ocean : result.other).set(cell);
           }
       }
       for (auto const& [key, active] : root.layers)
@@ -234,6 +255,23 @@ namespace Noggit::Formats::ADT::ForeverLiquid
           throw std::runtime_error("Forever MALP does not cover its active MH2O liquid");
       }
       return result;
+    }
+
+    inline bool dryOceanNeighborhood(Bytes const& raster, unsigned x, unsigned y)
+    {
+      // Native raster sample (x+2,y+2) carries the depth for ROOT cell (x,y).
+      // Require the surrounding samples to agree that it is dry. readPatches
+      // verifies finiteness before we inspect the half-float sign and zero bits.
+      for (unsigned dy = 1; dy <= 3; ++dy)
+        for (unsigned dx = 1; dx <= 3; ++dx)
+        {
+          auto const p = ((y + dy) * 132 + x + dx) * 8;
+          auto const distance = RetailLiquid::word(raster, p, 2);
+          if (distance <= 0x8000u || RetailLiquid::word(raster, p + 4, 2) != 0
+              || RetailLiquid::word(raster, p + 6, 2) != 0)
+            return false;
+        }
+      return true;
     }
 
     inline Footprint includePerimeter(Footprint const& covered)
@@ -252,7 +290,7 @@ namespace Noggit::Formats::ADT::ForeverLiquid
   // Describes only verified terrain/liquid overlap. A caller must also
   // preserve the original liquid payloads, reject legacy MCLQ, and guard
   // uncertain tile-edge dependencies before accepting a terrain edit.
-  inline Footprint footprint(Bytes const& root, Bytes const& lod)
+  inline TerrainProtection footprint(Bytes const& root, Bytes const& lod)
   {
     auto const rootChunks = RetailLiquid::chunks(root);
     auto const lodChunks = RetailLiquid::chunks(lod);
@@ -274,9 +312,20 @@ namespace Noggit::Formats::ADT::ForeverLiquid
     auto lodLayers = detail::readDepthVisibility(*depth);
     if (liquid.active != lodLayers.visible)
       throw std::runtime_error("Forever MH2O and MLLD visibility differ");
-    auto covered = liquid.active | liquid.attributes | lodLayers.depth;
-    if (raster) covered |= detail::readPatches(*raster, *patches, liquid);
-    return detail::includePerimeter(covered);
+    auto const used = liquid.active | liquid.attributes | lodLayers.depth;
+    if (!raster) return {detail::includePerimeter(used), {}};
+    auto const bounds = detail::readPatches(*raster, *patches, liquid);
+    // Retain the original protection around true water, other patch types
+    // and any part of the ocean rectangle whose dry status is uncertain.
+    auto const candidates = bounds.ocean & ~detail::includePerimeter(used | bounds.other);
+    Footprint dryOcean;
+    // The shared apron still has the original protection. This tile cannot
+    // certify the neighbors' inputs to their raster and distant meshes.
+    for (unsigned y = 2; y < side - 2; ++y)
+      for (unsigned x = 2; x < side - 2; ++x)
+        if (candidates.test(y * side + x) && detail::dryOceanNeighborhood(*raster, x, y))
+          dryOcean.set(y * side + x);
+    return {detail::includePerimeter(used | bounds.ocean | bounds.other) & ~dryOcean, dryOcean};
   }
 
   // A strictly dry companion LOD has the empty water bounds and no liquid

@@ -262,7 +262,7 @@ The executable is written to `build/bin/Release`. Run
 window instead of automatically loading the configured or favorite
 project.
 
-For the `forever-editor` branch, see the [Forever Phase 1 build and live test guide](docs/forever-phase1.md) and the [Azeroth export validation guide](docs/forever-azeroth-export-validation.md).
+For the `forever-editor` branch, use the [pinned Windows build guide](docs/forever-windows-build.md), [ground-effect live checks](docs/forever-phase1.md), and [Phase 2 native export report](docs/forever-phase2.md). The [Azeroth export validation guide](docs/forever-azeroth-export-validation.md) covers reproducible file comparisons.
 
 ## Development Philosophy
 
@@ -376,6 +376,8 @@ Further following libraries are required for MySQL GUID Storage builds:
 -   MySQLCPPConn See below for detailed instructions
 
 ## Windows
+
+The `forever-editor` branch uses the [Visual Studio 2026 build configuration](docs/forever-windows-build.md).
 
 Text in `<brackets>` below are up to your choice but shall be replaced
 with the same choice every time the same text is contained.

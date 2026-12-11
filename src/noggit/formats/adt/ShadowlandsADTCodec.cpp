@@ -1,6 +1,7 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 
 #include <noggit/formats/adt/ShadowlandsADTCodec.hpp>
+#include <noggit/formats/adt/ForeverTerrainLayout.hpp>
 #include <noggit/formats/adt/TextureMetadata.hpp>
 #include <noggit/formats/adt/RetailObjectTables.hpp>
 #include <noggit/formats/adt/RetailObjectTransfer.hpp>
@@ -279,7 +280,11 @@ namespace Noggit::Formats::ADT
     std::vector<std::uint8_t> rewrite_mcnks(
       std::vector<std::uint8_t> const& modern,
       std::vector<std::uint8_t> const& legacy,
-      bool root_part)
+      bool root_part,
+      ForeverChunkEdits const* edits = nullptr,
+      std::vector<std::uint32_t> const* legacy_to_native_texture_slots = nullptr,
+      std::array<std::uint64_t, 256> const* mapping_cells = nullptr,
+      std::vector<std::uint32_t> const* native_texture_ids = nullptr)
     {
       auto const modern_chunks = parse_chunks(modern, root_part ? "modern ROOT" : "modern TEX0");
       auto const legacy_chunks = parse_chunks(legacy, "legacy ADT");
@@ -301,13 +306,85 @@ namespace Noggit::Formats::ADT
         }
         if (mcnk_index >= legacy_mcnks.size())
           throw std::runtime_error("Modern split ADT contains too many MCNK chunks.");
-        auto rewritten = rewrite_mcnk(
-          modern, chunk, legacy, *legacy_mcnks[mcnk_index++], root_part);
+        auto const index = mcnk_index++;
+        auto const& source = *legacy_mcnks[index];
+        if (edits && !(root_part ? ForeverTerrain::writesRoot((*edits)[index])
+                                : ForeverTerrain::writesTextures((*edits)[index])))
+        {
+          append_range(output, modern, chunk.offset, chunk.payload + chunk.size);
+          continue;
+        }
+        std::vector<std::uint8_t> rewritten;
+        if (!edits)
+          rewritten = rewrite_mcnk(modern, chunk, legacy, source, root_part);
+        else
+        {
+          auto const native = ForeverTerrain::ByteView{modern}.subspan(chunk.payload, chunk.size);
+          auto const canonical = ForeverTerrain::ByteView{legacy}.subspan(source.payload, source.size);
+          auto const mask = (*edits)[index];
+          if (root_part)
+          {
+            auto const affected = mapping_cells ? (*mapping_cells)[index] : ForeverTerrain::all_mapping_cells;
+            rewritten = make_chunk(chunk.magic, ForeverTerrain::rewriteRoot(native, canonical, mask, affected));
+          }
+          else
+          {
+            if (canonical.size() < sizeof(MapChunkHeader))
+              throw std::runtime_error("Canonical MCNK header is truncated when saving Forever textures.");
+            auto const slots = legacy_to_native_texture_slots
+              ? std::span<std::uint32_t const>{*legacy_to_native_texture_slots} : std::span<std::uint32_t const>{};
+            auto const ids = native_texture_ids
+              ? std::span<std::uint32_t const>{*native_texture_ids} : std::span<std::uint32_t const>{};
+            rewritten = make_chunk(chunk.magic,
+              ForeverTerrain::rewriteTextures(native, canonical.subspan(sizeof(MapChunkHeader)), mask, slots, ids));
+          }
+        }
         output.insert(output.end(), rewritten.begin(), rewritten.end());
       }
       if (mcnk_index != 256)
         throw std::runtime_error("Modern split ADT does not contain exactly 256 MCNK chunks.");
       return output;
+    }
+
+    std::array<std::uint64_t, 256> forever_mapping_cells(
+      std::vector<std::uint8_t> const& native_tex0, std::vector<std::uint8_t> const& legacy,
+      ForeverChunkEdits const& edits, std::vector<std::uint32_t> const& legacy_to_native_texture_slots,
+      std::vector<std::uint32_t> const& native_texture_ids = {})
+    {
+      std::vector<ChunkView> native_chunks;
+      std::vector<ChunkView> legacy_chunks;
+      auto collect_mcnks = [](auto const& bytes, char const* label, auto& out)
+      {
+        for (auto const& chunk : parse_chunks(bytes, label))
+          if (chunk.magic == fourcc('M','C','N','K'))
+            out.push_back(chunk);
+      };
+      collect_mcnks(native_tex0, "Forever TEX0", native_chunks);
+      collect_mcnks(legacy, "canonical ADT", legacy_chunks);
+      if (native_chunks.size() != edits.size() || legacy_chunks.size() != edits.size())
+        throw std::runtime_error("Forever ground-effect comparison requires complete MCNK tables.");
+
+      std::array<std::uint64_t, 256> result{};
+      for (std::size_t i = 0; i < edits.size(); ++i)
+      {
+        if (!ForeverTerrain::edited(edits[i], ForeverChunkEdit::GroundEffectMapping))
+          continue;
+        if (!ForeverTerrain::edited(edits[i], ForeverChunkEdit::Texture))
+        {
+          result[i] = ForeverTerrain::all_mapping_cells;
+          continue;
+        }
+        auto const& native = native_chunks[i];
+        auto const& canonical = legacy_chunks[i];
+        if (canonical.size < sizeof(MapChunkHeader))
+          throw std::runtime_error("Canonical MCNK header is truncated when comparing Forever selectors.");
+        result[i] = ForeverTerrain::changedMappingCells(
+          ForeverTerrain::ByteView{native_tex0}.subspan(native.payload, native.size),
+          ForeverTerrain::ByteView{legacy}.subspan(canonical.payload + sizeof(MapChunkHeader),
+                                                  canonical.size - sizeof(MapChunkHeader)),
+          legacy_to_native_texture_slots, native_texture_ids);
+      }
+      return result;
     }
 
     std::vector<std::uint8_t> rewrite_obj0_refs(
@@ -966,6 +1043,33 @@ namespace Noggit::Formats::ADT
       return retail ? RetailObjectTables::remap(obj1, output, true) : output;
     }
 
+    bool same_placement_angle(float original, float edited)
+    {
+      auto normalize = [](float angle) {
+        return angle - std::floor((angle + 180.f) / 360.f) * 360.f;
+      };
+      return original == edited || normalize(original) == edited || original == normalize(edited)
+        || normalize(original) == normalize(edited);
+    }
+
+    template<typename Entry>
+    bool same_placement(Entry lhs, Entry rhs)
+    {
+      for (std::size_t axis = 0; axis < 3; ++axis)
+      {
+        // Match the editor's one-step normalization even at the float boundary.
+        if (!same_placement_angle(lhs.rot[axis], rhs.rot[axis])) return false;
+        lhs.rot[axis] = rhs.rot[axis] = 0.f;
+      }
+      if constexpr (std::is_same_v<Entry, ENTRY_MODF>)
+      {
+        // Bounds are derived by the editor and do not by themselves mark an edit.
+        lhs.extents = {};
+        rhs.extents = {};
+      }
+      return std::memcmp(&lhs, &rhs, sizeof(Entry)) == 0;
+    }
+
     template<typename Entry>
     bool same_placements(std::vector<std::uint8_t> const& original_obj0,
                          std::vector<std::uint8_t> const& updated, std::uint32_t magic)
@@ -982,35 +1086,448 @@ namespace Noggit::Formats::ADT
       };
       std::sort(original.begin(), original.end(), by_identity);
       std::sort(edited.begin(), edited.end(), by_identity);
-      return std::equal(original.begin(), original.end(), edited.begin(), [](Entry const& a, Entry const& b) {
-        auto lhs = a;
-        auto rhs = b;
-        // Near 180 degrees, float rounding makes the editor's normalization
-        // non-idempotent. Accept its exact one-step result as well as equal
-        // normalized representations, without changing the on-disk angles.
+      return std::equal(original.begin(), original.end(), edited.begin(), same_placement<Entry>);
+    }
+
+    constexpr std::uint32_t no_placement_index = std::numeric_limits<std::uint32_t>::max();
+
+    template<typename Entry>
+    struct ForeverPlacementMerge
+    {
+      std::vector<Entry> records;
+      std::vector<std::uint32_t> original_indices;
+      std::vector<std::uint32_t> edited_indices;
+    };
+
+    template<typename Entry>
+    ForeverPlacementMerge<Entry> merge_forever_placements(
+      std::vector<Entry> const& original, std::vector<Entry> const& edited,
+      std::set<std::uint32_t> const& dirty, std::set<std::uint32_t>& changed)
+    {
+      ForeverPlacementMerge<Entry> merged;
+      merged.records.reserve(std::max(original.size(), edited.size()));
+      merged.original_indices.resize(original.size(), no_placement_index);
+      merged.edited_indices.resize(edited.size(), no_placement_index);
+      std::unordered_map<std::uint32_t, std::size_t> edited_by_uid;
+      for (std::size_t i = 0; i < edited.size(); ++i)
+        if (!edited_by_uid.emplace(edited[i].uniqueID, i).second)
+          throw std::runtime_error("Forever placement edit contains duplicate UIDs.");
+
+      std::set<std::uint32_t> original_uids;
+      for (std::size_t i = 0; i < original.size(); ++i)
+      {
+        auto const& source = original[i];
+        if (!original_uids.insert(source.uniqueID).second)
+          throw std::runtime_error("Forever OBJ0 contains duplicate placement UIDs.");
+        auto const destination = edited_by_uid.find(source.uniqueID);
+        if (!dirty.count(source.uniqueID) || (destination != edited_by_uid.end()
+            && same_placement(source, edited[destination->second])))
+        {
+          merged.original_indices[i] = static_cast<std::uint32_t>(merged.records.size());
+          merged.records.push_back(source);
+          continue;
+        }
+
+        changed.insert(source.uniqueID);
+        if (destination == edited_by_uid.end()) continue;
+        merged.edited_indices[destination->second] = static_cast<std::uint32_t>(merged.records.size());
+        auto next = edited[destination->second];
         for (std::size_t axis = 0; axis < 3; ++axis)
+          if (same_placement_angle(source.rot[axis], next.rot[axis])) next.rot[axis] = source.rot[axis];
+        merged.records.push_back(next);
+      }
+
+      for (std::size_t i = 0; i < edited.size(); ++i)
+      {
+        auto const& entry = edited[i];
+        if (!dirty.count(entry.uniqueID) || original_uids.count(entry.uniqueID)) continue;
+        changed.insert(entry.uniqueID);
+        merged.edited_indices[i] = static_cast<std::uint32_t>(merged.records.size());
+        merged.records.push_back(entry);
+      }
+      return merged;
+    }
+
+    void append_merged_refs(std::vector<std::uint32_t>& output,
+                            std::vector<std::uint32_t> const& refs,
+                            std::vector<std::uint32_t> const& indices)
+    {
+      std::set<std::uint32_t> unique;
+      for (auto const ref : refs)
+      {
+        if (ref >= indices.size() || !unique.insert(ref).second)
+          throw std::runtime_error("Forever OBJ0 contains an invalid or duplicate chunk reference.");
+        if (indices[ref] != no_placement_index) output.push_back(indices[ref]);
+      }
+    }
+
+    struct ForeverObjectMerge
+    {
+      std::vector<std::uint8_t> primary;
+      std::vector<ENTRY_MDDF> doodads;
+      std::vector<ENTRY_MODF> wmos;
+      std::set<std::uint32_t> changed;
+      std::vector<ENTRY_MDDF> original_doodads;
+      std::vector<ENTRY_MODF> original_wmos;
+    };
+
+    ForeverObjectMerge merge_forever_obj0(
+      std::vector<std::uint8_t> const& original, std::vector<std::uint8_t> const& root,
+      std::vector<std::uint8_t> const& legacy, std::vector<std::uint8_t> const& mddf,
+      std::vector<std::uint8_t> const& modf, std::set<std::uint32_t> const& dirty)
+    {
+      auto const m2_magic = fourcc('M','D','D','F');
+      auto const wmo_magic = fourcc('M','O','D','F');
+      auto const mcnk_magic = fourcc('M','C','N','K');
+      auto const mcrd_magic = fourcc('M','C','R','D');
+      auto const mcrw_magic = fourcc('M','C','R','W');
+      auto const chunks = parse_chunks(original, "original Forever OBJ0");
+      auto const* old_mddf = find_chunk(chunks, m2_magic);
+      auto const* old_modf = find_chunk(chunks, wmo_magic);
+      auto old_m2 = old_mddf ? placement_records<ENTRY_MDDF>(original, *old_mddf, "original Forever MDDF")
+                            : std::vector<ENTRY_MDDF>{};
+      auto old_wmo = old_modf ? placement_records<ENTRY_MODF>(original, *old_modf, "original Forever MODF")
+                             : std::vector<ENTRY_MODF>{};
+      auto const new_m2 = placement_records<ENTRY_MDDF>(mddf, {0, 0, 0, static_cast<std::uint32_t>(mddf.size())}, "edited Forever MDDF");
+      auto const new_wmo = placement_records<ENTRY_MODF>(modf, {0, 0, 0, static_cast<std::uint32_t>(modf.size())}, "edited Forever MODF");
+      std::set<std::uint32_t> changed;
+      auto m2 = merge_forever_placements(old_m2, new_m2, dirty, changed);
+      auto wmo = merge_forever_placements(old_wmo, new_wmo, dirty, changed);
+      if (changed.empty()) return {original, {}, {}, {}, {}, {}};
+      auto const wmo_changed = [&](auto const& entries) {
+        return std::any_of(entries.begin(), entries.end(), [&](auto const& e) { return changed.count(e.uniqueID); });
+      };
+      if ((wmo_changed(old_wmo) || wmo_changed(wmo.records))
+          && find_chunk(chunks, fourcc('M','L','M','B')))
+        throw std::runtime_error("Forever OBJ0 WMO edits with an auxiliary MLMB table are unsupported.");
+
+      // OBJ0 chunk order follows the original ROOT. The editor serializes by
+      // grid coordinate, so index the edited MCNKs by their headers first.
+      std::array<std::size_t, 256> original_order{};
+      std::size_t root_count = 0;
+      auto coordinate = [](std::vector<std::uint8_t> const& bytes, ChunkView const& chunk) {
+        if (chunk.size < sizeof(MapChunkHeader))
+          throw std::runtime_error("Forever ROOT has a truncated terrain chunk header.");
+        MapChunkHeader header{};
+        std::memcpy(&header, bytes.data() + chunk.payload, sizeof(header));
+        if (header.ix >= 16 || header.iy >= 16)
+          throw std::runtime_error("Forever ROOT has an invalid chunk coordinate.");
+        return std::pair{static_cast<std::size_t>(header.iy) * 16 + header.ix, header};
+      };
+      std::array<bool, 256> original_seen{};
+      for (auto const& chunk : parse_chunks(root, "original Forever ROOT"))
+      {
+        if (chunk.magic != mcnk_magic) continue;
+        auto const grid = coordinate(root, chunk).first;
+        if (root_count == 256 || original_seen[grid])
+          throw std::runtime_error("Forever ROOT repeats a terrain chunk coordinate.");
+        original_seen[grid] = true;
+        original_order[root_count++] = grid;
+      }
+      struct ChunkReferences { std::vector<std::uint32_t> m2, wmo; };
+      std::array<ChunkReferences, 256> edited_refs;
+      std::array<bool, 256> edited_seen{};
+      for (auto const& chunk : parse_chunks(legacy, "edited Forever ADT"))
+      {
+        if (chunk.magic != mcnk_magic) continue;
+        auto const [grid, header] = coordinate(legacy, chunk);
+        if (edited_seen[grid]) throw std::runtime_error("Edited Forever ADT repeats a chunk coordinate.");
+        edited_seen[grid] = true;
+        auto const sub = parse_chunks(legacy, chunk.payload + sizeof(MapChunkHeader),
+                                      chunk.payload + chunk.size, "edited Forever MCNK", true);
+        auto const* mcrf = find_chunk(sub, fourcc('M','C','R','F'));
+        auto const total = static_cast<std::uint64_t>(header.nDoodadRefs) + header.nMapObjRefs;
+        if (!mcrf || mcrf->size != total * sizeof(std::uint32_t))
+          throw std::runtime_error("Edited Forever MCNK reference counts do not match MCRF.");
+        auto const indices = placement_records<std::uint32_t>(legacy, *mcrf, "edited Forever MCRF");
+        auto const split = indices.begin() + header.nDoodadRefs;
+        append_merged_refs(edited_refs[grid].m2, {indices.begin(), split}, m2.edited_indices);
+        append_merged_refs(edited_refs[grid].wmo, {split, indices.end()}, wmo.edited_indices);
+      }
+      if (root_count != 256 || std::find(edited_seen.begin(), edited_seen.end(), false) != edited_seen.end())
+        throw std::runtime_error("Forever placement editing requires all 256 terrain chunks.");
+
+      std::vector<std::uint8_t> bytes;
+      std::size_t ordinal = 0;
+      bool emitted_mddf = false, emitted_modf = false;
+      auto append = [](std::vector<std::uint8_t>& output, std::uint32_t magic, auto const& values) {
+        auto const chunk = make_chunk(magic, record_bytes(values));
+        output.insert(output.end(), chunk.begin(), chunk.end());
+      };
+      std::set<std::uint32_t> covered;
+      for (auto const& chunk : chunks)
+      {
+        if (chunk.magic == m2_magic || chunk.magic == wmo_magic)
         {
-          auto normalize = [](float angle) {
-            return angle - std::floor((angle + 180.f) / 360.f) * 360.f;
-          };
-          auto const original_angle = lhs.rot[axis];
-          auto const edited_angle = rhs.rot[axis];
-          if (original_angle != edited_angle
-              && normalize(original_angle) != edited_angle
-              && original_angle != normalize(edited_angle)
-              && normalize(original_angle) != normalize(edited_angle))
-            return false;
-          lhs.rot[axis] = rhs.rot[axis] = 0.f;
+          auto& emitted = chunk.magic == m2_magic ? emitted_mddf : emitted_modf;
+          if (emitted) throw std::runtime_error("Forever OBJ0 repeats a placement chunk.");
+          emitted = true;
+          if (chunk.magic == m2_magic) append(bytes, m2_magic, m2.records);
+          else append(bytes, wmo_magic, wmo.records);
         }
-        if constexpr (std::is_same_v<Entry, ENTRY_MODF>)
+        else if (chunk.magic == mcnk_magic)
         {
-          // Bounds are derived by the editor, not a user placement change.
-          // Unchanged transforms keep the original OBJ0 bounds together with OBJ1.
-          lhs.extents = {};
-          rhs.extents = {};
+          if (ordinal == 256) throw std::runtime_error("Forever OBJ0 has too many terrain reference chunks.");
+          auto const& fresh = edited_refs[original_order[ordinal++]];
+          for (auto const ref : fresh.m2) covered.insert(m2.records[ref].uniqueID);
+          for (auto const ref : fresh.wmo) covered.insert(wmo.records[ref].uniqueID);
+          std::vector<std::uint8_t> payload;
+          bool emitted_m2 = false, emitted_wmo = false;
+          for (auto const& sub : parse_chunks(original, chunk.payload, chunk.payload + chunk.size, "Forever OBJ0 MCNK"))
+          {
+            if (sub.magic != mcrd_magic && sub.magic != mcrw_magic)
+            {
+              append_range(payload, original, sub.offset, sub.payload + sub.size);
+              continue;
+            }
+            bool const is_m2 = sub.magic == mcrd_magic;
+            auto& emitted = is_m2 ? emitted_m2 : emitted_wmo;
+            if (emitted) throw std::runtime_error("Forever OBJ0 repeats a chunk reference table.");
+            emitted = true;
+            std::vector<std::uint32_t> refs;
+            append_merged_refs(refs, placement_records<std::uint32_t>(original, sub, "Forever OBJ0 references"),
+                               is_m2 ? m2.original_indices : wmo.original_indices);
+            auto const& incoming = is_m2 ? fresh.m2 : fresh.wmo;
+            refs.insert(refs.end(), incoming.begin(), incoming.end());
+            if (!refs.empty() || sub.size == 0) append(payload, sub.magic, refs);
+          }
+          if (!emitted_m2 && !fresh.m2.empty()) append(payload, mcrd_magic, fresh.m2);
+          if (!emitted_wmo && !fresh.wmo.empty()) append(payload, mcrw_magic, fresh.wmo);
+          auto const rewritten = make_chunk(mcnk_magic, payload);
+          bytes.insert(bytes.end(), rewritten.begin(), rewritten.end());
         }
-        return std::memcmp(&lhs, &rhs, sizeof(Entry)) == 0;
-      });
+        else append_range(bytes, original, chunk.offset, chunk.payload + chunk.size);
+      }
+      if (ordinal != 256) throw std::runtime_error("Forever OBJ0 needs exactly 256 reference chunks.");
+      if (!emitted_mddf && !m2.records.empty())
+        bytes = replace_top_level_chunk(bytes, m2_magic, make_chunk(m2_magic, record_bytes(m2.records)));
+      if (!emitted_modf && !wmo.records.empty())
+        bytes = replace_top_level_chunk(bytes, wmo_magic, make_chunk(wmo_magic, record_bytes(wmo.records)));
+      auto checked = [&](auto const& records) {
+        for (auto const& entry : records)
+          if (changed.count(entry.uniqueID) && !covered.count(entry.uniqueID))
+            throw std::runtime_error("Edited Forever placement has no chunk coverage: " + std::to_string(entry.uniqueID));
+      };
+      checked(m2.records);
+      checked(wmo.records);
+      return {std::move(bytes), std::move(m2.records), std::move(wmo.records), std::move(changed),
+              std::move(old_m2), std::move(old_wmo)};
+    }
+
+    LodExtent forever_edited_extent(std::uint32_t uid, std::map<std::uint32_t, std::array<float, 6>> const& bounds)
+    {
+      auto const found = bounds.find(uid);
+      if (found == bounds.end())
+        throw std::runtime_error("No verified bounds for edited Forever placement " + std::to_string(uid));
+      auto const& e = found->second;
+      if (!std::all_of(e.begin(), e.end(), [](float x) { return std::isfinite(x); })
+          || e[0] > e[3] || e[1] > e[4] || e[2] > e[5])
+        throw std::runtime_error("Invalid bounds for edited Forever placement " + std::to_string(uid));
+      ENTRY_MODF world{};
+      world.extents = {glm::vec3(e[0], e[1], e[2]), glm::vec3(e[3], e[4], e[5])};
+      return map_object_extent(world);
+    }
+
+    template<typename Entry>
+    struct ForeverLodRow
+    {
+      Entry entry;
+      LodExtent extent;
+      std::uint32_t lod = 0;
+      std::uint32_t index = 0xFFFFFFFFu;
+    };
+
+    template<typename Entry, typename Primary, std::size_t GroupCount, typename Update>
+    std::array<std::vector<ForeverLodRow<Entry>>, GroupCount> merge_forever_lod_rows(
+      std::vector<Entry> const& original, std::vector<LodExtent> const& extents,
+      std::vector<std::uint32_t> const& lod, std::vector<std::uint32_t> const& indices,
+      std::array<std::uint32_t, GroupCount> const& counts,
+      std::vector<Primary> const& old_primary, std::vector<Primary> const& new_primary,
+      std::set<std::uint32_t> const& changed, std::map<std::uint32_t, std::array<float, 6>> const& bounds,
+      Update update)
+    {
+      std::size_t total = 0;
+      for (auto count : counts) total += count;
+      if (total != original.size() || extents.size() != total
+          || (!lod.empty() && lod.size() != total) || (!indices.empty() && indices.size() != total))
+        throw std::runtime_error("Forever OBJ1 placement counts or metadata are inconsistent.");
+      std::map<std::uint32_t, Primary const*> previous, current;
+      for (auto const& entry : old_primary) previous.emplace(entry.uniqueID, &entry);
+      for (auto const& entry : new_primary) current.emplace(entry.uniqueID, &entry);
+      std::set<std::uint32_t> original_uids;
+      std::array<std::vector<ForeverLodRow<Entry>>, GroupCount> groups, edited;
+      std::size_t index = 0;
+      for (std::size_t group = 0; group < GroupCount; ++group)
+      {
+        for (std::size_t i = 0; i < counts[group]; ++i, ++index)
+        {
+          auto const& entry = original[index];
+          if (!original_uids.insert(entry.uniqueID).second)
+            throw std::runtime_error("Forever OBJ1 contains duplicate placement UIDs.");
+          ForeverLodRow<Entry> row{entry, extents[index]};
+          if (!lod.empty()) row.lod = lod[index];
+          if (!indices.empty()) row.index = indices[index];
+          if (!changed.count(entry.uniqueID))
+          {
+            groups[group].push_back(row);
+            continue;
+          }
+          auto const next = current.find(entry.uniqueID);
+          if (next == current.end()) continue;
+          auto const prior = previous.find(entry.uniqueID);
+          row.entry = update(*next->second, &entry, prior == previous.end() ? nullptr : prior->second);
+          if (row.entry.nameID != entry.nameID)
+          {
+            row.lod = 0;
+            row.index = 0xFFFFFFFFu;
+          }
+          row.extent = forever_edited_extent(entry.uniqueID, bounds);
+          edited[group].push_back(row);
+        }
+      }
+      for (auto const& entry : new_primary)
+      {
+        // A stock object shipped only in OBJ0 stays primary-only. New or
+        // transferred objects have no previous membership on this tile.
+        if (!changed.count(entry.uniqueID) || previous.count(entry.uniqueID) || original_uids.count(entry.uniqueID))
+          continue;
+        edited[0].push_back({update(entry, nullptr, nullptr), forever_edited_extent(entry.uniqueID, bounds)});
+      }
+      for (std::size_t group = 0; group < GroupCount; ++group)
+        for (auto const& row : edited[group])
+        {
+          auto& destination = groups[group];
+          auto insertion = std::find_if(destination.begin(), destination.end(), [&](auto const& other) {
+            return row.extent.radius > other.extent.radius;
+          });
+          destination.insert(insertion, row);
+        }
+      return groups;
+    }
+
+    std::vector<std::uint8_t> merge_forever_obj1(std::vector<std::uint8_t> const& original,
+      ForeverObjectMerge const& primary, std::map<std::uint32_t, std::array<float, 6>> const& bounds)
+    {
+      if (primary.changed.empty()) return original;
+      auto const chunks = parse_chunks(original, "original Forever OBJ1");
+      auto const mldd = fourcc('M','L','D','D'), mldx = fourcc('M','L','D','X');
+      auto const mlmd = fourcc('M','L','M','D'), mlmx = fourcc('M','L','M','X');
+      auto const mldl = fourcc('M','L','D','L'), mdli = fourcc('M','D','L','I');
+      auto const mlfd = fourcc('M','L','F','D');
+      auto table = [&](std::uint32_t magic, bool required) {
+        ChunkView const* found = nullptr;
+        for (auto const& chunk : chunks)
+          if (chunk.magic == magic)
+          {
+            if (found) throw std::runtime_error("Forever OBJ1 repeats a placement table.");
+            found = &chunk;
+          }
+        if (!found && required) throw std::runtime_error("Forever OBJ1 is missing a placement table.");
+        return found;
+      };
+      auto const doodads = placement_records<ENTRY_MDDF>(original, *table(mldd, true), "Forever MLDD");
+      auto const doodad_extents = placement_records<LodExtent>(original, *table(mldx, true), "Forever MLDX");
+      auto const wmos = placement_records<LodMapObject>(original, *table(mlmd, true), "Forever MLMD");
+      auto const wmo_extents = placement_records<LodExtent>(original, *table(mlmx, true), "Forever MLMX");
+      auto const* lod = table(mldl, false);
+      auto const* index = table(mdli, false);
+      auto const* groups = table(mlfd, false);
+      auto const doodad_lod = lod ? placement_records<std::uint32_t>(original, *lod, "Forever MLDL") : std::vector<std::uint32_t>{};
+      auto const doodad_index = index ? placement_records<std::uint32_t>(original, *index, "Forever MDLI") : std::vector<std::uint32_t>{};
+      auto counts = groups ? placement_records<std::uint32_t>(original, *groups, "Forever MLFD") : std::vector<std::uint32_t>(12);
+      if (!groups)
+      {
+        counts[3] = static_cast<std::uint32_t>(doodads.size());
+        counts[8] = counts[9] = static_cast<std::uint32_t>(wmos.size());
+      }
+      if (counts.size() != 12 || (lod && doodad_lod.size() != doodads.size())
+          || (index && doodad_index.size() != doodads.size()))
+        throw std::runtime_error("Forever OBJ1 uses an unsupported placement layout.");
+      auto const third_m2 = static_cast<std::uint64_t>(counts[3]) + counts[4];
+      if (counts[0] || counts[6] || counts[7] || counts[10]
+          || ((counts[1] || counts[4]) && counts[1] != counts[3])
+          || ((counts[2] || counts[5]) && counts[2] != third_m2)
+          || ((counts[8] || counts[11]) && counts[8] != counts[9]))
+        throw std::runtime_error("Forever OBJ1 uses noncontiguous or overlapping MLFD groups.");
+      auto const affected = [&](auto const& entries) {
+        return std::any_of(entries.begin(), entries.end(), [&](auto const& e) { return primary.changed.count(e.uniqueID); });
+      };
+      if (table(fourcc('M','L','D','B'), false) && (affected(doodads) || affected(primary.doodads)))
+        throw std::runtime_error("Forever OBJ1 M2 edits with an auxiliary MLDB table are unsupported.");
+      if (table(fourcc('M','L','M','B'), false) && (affected(wmos) || affected(primary.wmos)))
+        throw std::runtime_error("Forever OBJ1 WMO edits with an auxiliary MLMB table are unsupported.");
+      if (index)
+      {
+        auto const* definitions = table(fourcc('M','D','L','D'), false);
+        if (definitions && definitions->size % 32)
+          throw std::runtime_error("Forever OBJ1 MDLD has an invalid definition size.");
+        auto const count = definitions ? definitions->size / 32 : 0;
+        for (auto const value : doodad_index)
+          if (value != no_placement_index && value >= count)
+            throw std::runtime_error("Forever OBJ1 MDLI references an invalid definition.");
+      }
+      auto const updated_doodads = merge_forever_lod_rows(doodads, doodad_extents, doodad_lod, doodad_index,
+        std::array{counts[3], counts[4], counts[5]}, primary.original_doodads, primary.doodads, primary.changed, bounds,
+        [](ENTRY_MDDF entry, ENTRY_MDDF const* old, ENTRY_MDDF const*) {
+          entry.flags = old && old->nameID == entry.nameID ? old->flags : 0x60;
+          return entry;
+        });
+      auto const updated_wmos = merge_forever_lod_rows(wmos, wmo_extents, {}, {},
+        std::array{counts[8], counts[11]}, primary.original_wmos, primary.wmos, primary.changed, bounds,
+        [](ENTRY_MODF const& entry, LodMapObject const* old, ENTRY_MODF const* prior) {
+          bool const same_asset = old && old->nameID == entry.nameID;
+          if ((old && (old->flags & 0x80)) || (entry.flags & 0x80))
+            throw std::runtime_error("Forever OBJ1 multiset placement edits are unsupported.");
+          LodMapObject result{};
+          result.nameID = entry.nameID;
+          result.uniqueID = entry.uniqueID;
+          std::copy(std::begin(entry.pos), std::end(entry.pos), std::begin(result.pos));
+          std::copy(std::begin(entry.rot), std::end(entry.rot), std::begin(result.rot));
+          result.flags = same_asset ? old->flags : entry.flags;
+          result.doodadSet = same_asset && prior && prior->doodadSet == entry.doodadSet ? old->doodadSet : entry.doodadSet;
+          result.nameSet = same_asset && prior && prior->nameSet == entry.nameSet ? old->nameSet : entry.nameSet;
+          result.scale = same_asset && prior && prior->scale == entry.scale ? old->scale : entry.scale;
+          return result;
+        });
+
+      std::vector<ENTRY_MDDF> m2;
+      std::vector<LodMapObject> wmo;
+      std::vector<LodExtent> m2_bounds, wmo_bounds;
+      std::vector<std::uint32_t> m2_lod, m2_index;
+      for (std::size_t group = 0; group < updated_doodads.size(); ++group)
+      {
+        counts[3 + group] = static_cast<std::uint32_t>(updated_doodads[group].size());
+        for (auto const& row : updated_doodads[group])
+        {
+          m2.push_back(row.entry);
+          m2_bounds.push_back(row.extent);
+          if (lod) m2_lod.push_back(row.lod);
+          if (index) m2_index.push_back(row.index);
+        }
+      }
+      if (counts[1] || counts[4]) counts[1] = counts[3];
+      if (counts[2] || counts[5]) counts[2] = counts[3] + counts[4];
+      counts[9] = static_cast<std::uint32_t>(updated_wmos[0].size());
+      if (counts[8] || !updated_wmos[1].empty()) counts[8] = counts[9];
+      counts[11] = static_cast<std::uint32_t>(updated_wmos[1].size());
+      for (auto const& group : updated_wmos)
+        for (auto const& row : group)
+        {
+          wmo.push_back(row.entry);
+          wmo_bounds.push_back(row.extent);
+        }
+      auto bytes = original;
+      auto replace = [&](std::uint32_t magic, auto const& records) {
+        bytes = replace_top_level_chunk(bytes, magic, make_chunk(magic, record_bytes(records)));
+      };
+      replace(mldd, m2);
+      replace(mldx, m2_bounds);
+      replace(mlmd, wmo);
+      replace(mlmx, wmo_bounds);
+      if (lod) replace(mldl, m2_lod);
+      if (index) replace(mdli, m2_index);
+      if (groups) replace(mlfd, counts);
+      return bytes;
     }
 
     std::vector<std::uint8_t> primary_for_save(
@@ -1163,7 +1680,9 @@ namespace Noggit::Formats::ADT
                                                 std::uint32_t placement_magic,
                                                 std::uint32_t offsets_magic,
                                                 std::uint32_t strings_magic,
-                                                std::vector<std::uint8_t> const& original_obj0)
+                                                std::vector<std::uint8_t> const& original_obj0,
+                                                std::set<std::uint32_t> const* only = nullptr,
+                                                std::map<std::uint32_t, std::uint32_t> const* file_ids = nullptr)
     {
       auto const chunks = parse_chunks(legacy, "legacy ADT");
       auto const* placements = find_chunk(chunks, placement_magic);
@@ -1176,20 +1695,21 @@ namespace Noggit::Formats::ADT
       auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
       auto* listfile = client_data->listfile();
 
-      std::unordered_map<std::uint64_t, std::uint16_t> original_flags;
-      if constexpr (std::is_same_v<Entry, ENTRY_MDDF>)
+      struct OriginalPlacementOptions { std::uint16_t flags; std::uint16_t scale; };
+      std::unordered_map<std::uint64_t, OriginalPlacementOptions> original_options;
+      if (only || std::is_same_v<Entry, ENTRY_MDDF>)
       {
         auto const original_chunks = parse_chunks(original_obj0, "original OBJ0");
         if (auto const* original = find_chunk(original_chunks, placement_magic))
         {
           if (original->size % sizeof(Entry) != 0)
-            throw std::runtime_error("Original OBJ0 MDDF chunk has an invalid size.");
+            throw std::runtime_error("Original OBJ0 placement chunk has an invalid size.");
           for (std::size_t i = 0; i < original->size / sizeof(Entry); ++i)
           {
             Entry entry{};
             std::memcpy(&entry, original_obj0.data() + original->payload + i * sizeof(Entry), sizeof(Entry));
             auto const key = (static_cast<std::uint64_t>(entry.uniqueID) << 32) | entry.nameID;
-            original_flags.emplace(key, entry.flags);
+            original_options.emplace(key, OriginalPlacementOptions{entry.flags, entry.scale});
           }
         }
       }
@@ -1199,16 +1719,29 @@ namespace Noggit::Formats::ADT
       {
         Entry entry{};
         std::memcpy(&entry, legacy.data() + placements->payload + i * sizeof(Entry), sizeof(Entry));
-        auto const path = indexed_path(legacy, offsets, strings, entry.nameID);
-        auto const id = listfile->getFileDataID(path);
-        if (!id)
-          throw std::runtime_error("No FileDataID found for modern ADT placement: " + path);
-        entry.nameID = id;
+        if (only && !only->count(entry.uniqueID))
+        {
+          // Preserve candidate row indices for MCRF. These records do not
+          // participate in the native save or require filename resolution.
+          std::memcpy(payload.data() + i * sizeof(Entry), &entry, sizeof(Entry));
+          continue;
+        }
+        std::uint32_t native_id = 0;
+        if (file_ids)
+          if (auto const it = file_ids->find(entry.uniqueID); it != file_ids->end()) native_id = it->second;
+        if (!native_id)
+        {
+          auto const path = indexed_path(legacy, offsets, strings, entry.nameID);
+          native_id = listfile->getFileDataID(path);
+          if (!native_id)
+            throw std::runtime_error("No FileDataID found for modern ADT placement: " + path);
+        }
+        entry.nameID = native_id;
         if constexpr (std::is_same_v<Entry, ENTRY_MDDF>)
         {
           auto const key = (static_cast<std::uint64_t>(entry.uniqueID) << 32) | entry.nameID;
-          if (auto const it = original_flags.find(key); it != original_flags.end())
-            entry.flags = it->second;
+          if (auto const it = original_options.find(key); it != original_options.end())
+            entry.flags = it->second.flags;
           // Existing Retail tiles also carry 0x40 (including 12.1 map 3075).
           // Only apply defaults to new placements; never normalize shipped flags.
           else if (client_data->version() == BlizzardArchive::ClientVersion::RETAIL)
@@ -1219,11 +1752,43 @@ namespace Noggit::Formats::ADT
         else if constexpr (std::is_same_v<Entry, ENTRY_MODF>)
         {
           // Existing modern OBJ0 WMO placements use these bits with FileDataIDs.
-          entry.flags |= 0x000C;
+          auto const key = placement_key(entry.nameID, entry.uniqueID);
+          if (only)
+          {
+            if (auto const it = original_options.find(key); it != original_options.end())
+            {
+              entry.flags = it->second.flags;
+              // The loader treats an absent WMO scale as 1.0.
+              if (!it->second.scale && entry.scale == 1024) entry.scale = 0;
+            }
+            else entry.flags |= 0x000C;
+          }
+          else entry.flags |= 0x000C;
         }
         std::memcpy(payload.data() + i * sizeof(Entry), &entry, sizeof(Entry));
       }
       return payload;
+    }
+
+    std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> forever_objects_for_save(
+      ShadowlandsADTBackingStore const& backing, std::vector<std::uint8_t> const& legacy,
+      ForeverSaveOptions const& options, std::set<std::uint32_t>* changed_placements = nullptr)
+    {
+      auto const& original = backing.part(ShadowlandsADTPart::Obj0).bytes;
+      auto const& original_lod = backing.part(ShadowlandsADTPart::Obj1).bytes;
+      if (changed_placements) changed_placements->clear();
+      if (options.object_uids.empty()) return {original, original_lod};
+      auto const mddf = modern_placements<ENTRY_MDDF>(legacy, fourcc('M','D','D','F'),
+        fourcc('M','M','I','D'), fourcc('M','M','D','X'), original, &options.object_uids, &options.object_file_ids);
+      auto const modf = modern_placements<ENTRY_MODF>(legacy, fourcc('M','O','D','F'),
+        fourcc('M','W','I','D'), fourcc('M','W','M','O'), original, &options.object_uids, &options.object_file_ids);
+      auto merged = merge_forever_obj0(original, backing.part(ShadowlandsADTPart::Root).bytes,
+        legacy, mddf, modf, options.object_uids);
+      if (!merged.changed.empty() && !backing.has(ShadowlandsADTPart::Obj1))
+        throw std::runtime_error("Cannot change Forever placements without a supported original OBJ1.");
+      auto lod = merge_forever_obj1(original_lod, merged, options.object_bounds);
+      if (changed_placements) *changed_placements = std::move(merged.changed);
+      return {std::move(merged.primary), std::move(lod)};
     }
 
     void save_parts(std::vector<std::pair<std::string, std::vector<std::uint8_t>>> const& parts)
@@ -1720,12 +2285,255 @@ namespace Noggit::Formats::ADT
     return backing;
   }
 
+  namespace
+  {
+    using Bytes = std::vector<std::uint8_t>;
+
+    std::pair<std::vector<std::uint32_t>, std::vector<std::uint32_t>> forever_texture_slots(
+      Bytes& tex0, Bytes const& legacy, ForeverChunkEdits const& edits)
+    {
+      auto const paths = legacy_string_table(legacy, fourcc('M','T','E','X'));
+      auto const tables = parse_chunks(tex0, "Forever TEX0");
+      auto const* mdid = find_chunk(tables, fourcc('M','D','I','D'));
+      if (!mdid || mdid->size % sizeof(std::uint32_t))
+        throw std::runtime_error("Forever TEX0 has no complete MDID table.");
+      auto ids = placement_records<std::uint32_t>(tex0, *mdid, "Forever MDID");
+      auto const old_size = ids.size();
+      auto const unassigned = std::numeric_limits<std::uint32_t>::max();
+      std::vector<std::uint32_t> slots(paths.size(), unassigned);
+      auto const* listfile = Noggit::Application::NoggitApplication::instance()->clientData()->listfile();
+      std::size_t index = 0;
+      for (auto const& chunk : parse_chunks(legacy, "legacy ADT"))
+      {
+        if (chunk.magic != fourcc('M','C','N','K')) continue;
+        if (!ForeverTerrain::writesTextures(edits.at(index++))) continue;
+        if (chunk.size < sizeof(MapChunkHeader))
+          throw std::runtime_error("Canonical texture chunk has a truncated header.");
+        auto const contents = ForeverTerrain::ByteView{legacy}.subspan(
+          chunk.payload + sizeof(MapChunkHeader), chunk.size - sizeof(MapChunkHeader));
+        auto const textures = ForeverTerrain::readTextures(ForeverTerrain::parse(contents, true));
+        for (auto const& layer : textures.layers)
+        {
+          auto& slot = slots.at(layer.textureID);
+          if (slot != unassigned) continue;
+          auto const id = listfile->getFileDataID(paths.at(layer.textureID));
+          if (!id)
+            throw std::runtime_error("No FileDataID found for edited Forever texture: " + paths.at(layer.textureID));
+          auto const found = std::find(ids.begin(), ids.end(), id);
+          slot = static_cast<std::uint32_t>(found - ids.begin());
+          if (found == ids.end()) ids.push_back(id);
+        }
+      }
+      if (ids.size() == old_size) return {std::move(slots), std::move(ids)};
+
+      // Existing records keep their exact slots and optional height metadata.
+      // Only the already-understood native tables may grow in parallel.
+      std::vector<std::pair<std::uint32_t, Bytes>> expanded;
+      for (auto const& chunk : tables)
+      {
+        auto const magic = chunk.magic;
+        if (magic == fourcc('M','H','I','D') || magic == fourcc('M','T','X','P'))
+        {
+          auto const record_size = magic == fourcc('M','H','I','D') ? 4u : 16u;
+          if (chunk.size != old_size * record_size)
+            throw std::runtime_error("Forever TEX0 texture metadata does not match the original MDID table.");
+          Bytes records(tex0.begin() + chunk.payload, tex0.begin() + chunk.payload + chunk.size);
+          records.resize(ids.size() * record_size, 0);
+          if (record_size == 16)
+          {
+            float const height_offset = 1.0f;
+            for (auto slot = old_size; slot < ids.size(); ++slot)
+              std::memcpy(records.data() + slot * record_size + 8, &height_offset, sizeof(float));
+          }
+          expanded.emplace_back(magic, make_chunk(magic, records));
+        }
+        else if (magic != fourcc('M','V','E','R') && magic != fourcc('M','A','M','P')
+              && magic != fourcc('M','D','I','D') && magic != fourcc('M','C','N','K'))
+          throw std::runtime_error("Cannot add a Forever texture with unknown TEX0 table metadata.");
+      }
+      for (auto const& [magic, bytes] : expanded)
+        tex0 = replace_top_level_chunk(tex0, magic, bytes);
+      tex0 = replace_top_level_chunk(tex0, mdid->magic, make_chunk(mdid->magic, uint32_payload(ids)));
+      return {std::move(slots), std::move(ids)};
+    }
+
+    void preserve_forever_root_offsets(Bytes const& old_root, Bytes& root)
+    {
+      auto const original = parse_chunks(old_root, "original Forever ROOT");
+      auto const updated = parse_chunks(root, "updated Forever ROOT");
+      auto const* before = find_chunk(original, fourcc('M','H','D','R'));
+      auto const* after = find_chunk(updated, fourcc('M','H','D','R'));
+      if (!before || !after || before->size != sizeof(MHDR) || after->size != sizeof(MHDR)
+          || original.size() != updated.size())
+        throw std::runtime_error("Cannot verify the Forever ROOT file header.");
+      for (std::size_t i = 1; i < sizeof(MHDR) / sizeof(std::uint32_t); ++i)
+      {
+        std::uint32_t value;
+        std::memcpy(&value, old_root.data() + before->payload + i * 4, sizeof(value));
+        if (!value) continue;
+        if (i == offsetof(MHDR, mfbo) / 4 || i == offsetof(MHDR, mh2o) / 4)
+        {
+          auto const magic = i == offsetof(MHDR, mfbo) / 4
+            ? fourcc('M','F','B','O') : fourcc('M','H','2','O');
+          auto const* old_target = find_chunk(original, magic);
+          auto const* new_target = find_chunk(updated, magic);
+          if (!old_target || !new_target || old_target->offset != before->payload + value
+              || new_target->offset < after->payload
+              || new_target->offset - after->payload > std::numeric_limits<std::uint32_t>::max())
+            throw std::runtime_error("Cannot verify the relocated Forever ROOT liquid or flight-bounds offset.");
+          value = static_cast<std::uint32_t>(new_target->offset - after->payload);
+          std::memcpy(root.data() + after->payload + i * 4, &value, sizeof(value));
+        }
+        else if (!std::equal(original.begin(), original.end(), updated.begin(),
+                   [](ChunkView const& a, ChunkView const& b) { return a.offset == b.offset && a.size == b.size; }))
+          throw std::runtime_error("Cannot move Forever ROOT chunks with unrecognized MHDR fields.");
+      }
+    }
+
+    std::pair<bool, bool> forever_geometry_changes(Bytes const& original, Bytes const& updated,
+                                                   ForeverChunkEdits const& edits)
+    {
+      auto const before = parse_chunks(original, "original Forever ROOT");
+      auto const after = parse_chunks(updated, "updated Forever ROOT");
+      bool heights = false;
+      bool holes = false;
+      std::size_t index = 0;
+      for (std::size_t i = 0; i < before.size(); ++i)
+      {
+        auto const& a = before[i];
+        if (a.magic != fourcc('M','C','N','K')) continue;
+        auto const& b = after.at(i);
+        auto const mask = edits.at(index++);
+        if (!ForeverTerrain::edited(mask, ForeverChunkEdit::Holes)
+            && !ForeverTerrain::edited(mask, ForeverChunkEdit::Height))
+          continue;
+        MapChunkHeader first{}, second{};
+        std::memcpy(&first, original.data() + a.payload, sizeof(first));
+        std::memcpy(&second, updated.data() + b.payload, sizeof(second));
+        if (ForeverTerrain::edited(mask, ForeverChunkEdit::Holes))
+          holes = holes || (first.flags.flags.high_res_holes
+            ? first.ofsHeight != second.ofsHeight || first.ofsNormal != second.ofsNormal
+            : (first.holes & 0xFFFFu) != (second.holes & 0xFFFFu));
+        if (!heights && ForeverTerrain::edited(mask, ForeverChunkEdit::Height))
+        {
+          auto const subs = [](Bytes const& bytes, ChunkView const& chunk) {
+            return parse_chunks(bytes, chunk.payload + sizeof(MapChunkHeader),
+                                chunk.payload + chunk.size, "Forever ROOT MCNK");
+          };
+          auto const old_parts = subs(original, a);
+          auto const new_parts = subs(updated, b);
+          auto const* old_heights = find_chunk(old_parts, fourcc('M','C','V','T'));
+          auto const* new_heights = find_chunk(new_parts, fourcc('M','C','V','T'));
+          if (!old_heights || !new_heights || old_heights->size != 145 * sizeof(float)
+              || new_heights->size != old_heights->size)
+            throw std::runtime_error("Cannot verify the Forever ROOT height edit.");
+          for (std::size_t offset = 0; offset < old_heights->size; offset += sizeof(float))
+          {
+            float x, y;
+            std::memcpy(&x, original.data() + old_heights->payload + offset, sizeof(float));
+            std::memcpy(&y, updated.data() + new_heights->payload + offset, sizeof(float));
+            heights = heights || x + first.ypos != y + second.ypos;
+          }
+        }
+      }
+      return {heights, holes};
+    }
+
+    bool save_forever(ShadowlandsADTBackingStore const& backing, Bytes const& legacy,
+                      ForeverSaveOptions const& options)
+    {
+      auto const& original_root = backing.part(ShadowlandsADTPart::Root).bytes;
+      auto root = original_root;
+      auto const& original_tex0 = backing.part(ShadowlandsADTPart::Tex0).bytes;
+      auto tex0 = original_tex0;
+      std::array<std::uint64_t, 256> mapping{};
+      if (std::any_of(options.chunks.begin(), options.chunks.end(), ForeverTerrain::writesTextures))
+      {
+        auto const [slots, ids] = forever_texture_slots(tex0, legacy, options.chunks);
+        mapping = forever_mapping_cells(original_tex0, legacy, options.chunks, slots, ids);
+        tex0 = rewrite_mcnks(tex0, legacy, false, &options.chunks, &slots, nullptr, &ids);
+        if (tex0 != original_tex0) validate_tex0_alpha_layout(tex0);
+      }
+      if (std::any_of(options.chunks.begin(), options.chunks.end(), ForeverTerrain::writesRoot))
+      {
+        root = rewrite_mcnks(root, legacy, true, &options.chunks, nullptr, &mapping);
+        if (root != original_root) preserve_forever_root_offsets(original_root, root);
+      }
+
+      std::set<std::uint32_t> changed_placements;
+      auto [obj0, obj1] = forever_objects_for_save(backing, legacy, options, &changed_placements);
+      auto const& original_lod = backing.part(ShadowlandsADTPart::Lod).bytes;
+      auto lod = original_lod;
+      if (obj1 != backing.part(ShadowlandsADTPart::Obj1).bytes && !original_lod.empty())
+      {
+        auto const tables = parse_chunks(original_lod, "Forever terrain LOD");
+        auto const* bounds = find_chunk(tables, fourcc('M','L','H','D'));
+        if (!bounds || bounds->size != 28)
+          throw std::runtime_error("Cannot validate native LOD object coverage.");
+        float minimum, maximum;
+        std::memcpy(&minimum, original_lod.data() + bounds->payload + 12, sizeof(float));
+        std::memcpy(&maximum, original_lod.data() + bounds->payload + 16, sizeof(float));
+        for (auto const& [uid, extents] : options.object_bounds)
+          if (changed_placements.contains(uid) && !(extents[1] >= minimum && extents[4] <= maximum))
+            throw std::runtime_error("Placement UID " + std::to_string(uid)
+              + " exceeds the native terrain LOD object bounds. This export cannot expand those bounds safely.");
+      }
+      bool heights = false;
+      bool holes = false;
+      if (root != original_root)
+        std::tie(heights, holes) = forever_geometry_changes(original_root, root, options.chunks);
+
+      ForeverSaveOptions::HorizonFiles parts;
+      if (heights || holes)
+      {
+        if (original_lod.empty() || !options.prepare_horizon)
+          throw std::runtime_error("Forever terrain geometry requires native LOD and WDL sources.");
+        lod = TerrainLodUpdater::update(original_root, original_lod, root, nullptr, false, true);
+        parts = options.prepare_horizon(original_root, root, heights, holes);
+      }
+      auto stage = [&](ShadowlandsADTPart part, Bytes& bytes)
+      {
+        if (backing.part(part).bytes != bytes)
+          parts.emplace_back(backing.source.paths[part_index(part)], std::move(bytes));
+      };
+      stage(ShadowlandsADTPart::Root, root);
+      stage(ShadowlandsADTPart::Tex0, tex0);
+      stage(ShadowlandsADTPart::Obj0, obj0);
+      stage(ShadowlandsADTPart::Obj1, obj1);
+      bool const updated_lod = lod != original_lod;
+      stage(ShadowlandsADTPart::Lod, lod);
+      if (options.batch)
+      {
+        for (auto& [path, bytes] : parts)
+        {
+          auto& files = options.batch->files;
+          auto const previous = std::find_if(files.begin(), files.end(), [&](auto const& file) {
+            return file.first == path;
+          });
+          if (previous == files.end()) files.emplace_back(std::move(path), std::move(bytes));
+          else previous->second = std::move(bytes);
+        }
+      }
+      else
+        save_parts(parts);
+      return updated_lod;
+    }
+  }
+
+  void ShadowlandsADTCodec::commitForeverSaveBatch(ForeverSaveBatch const& batch)
+  {
+    save_parts(batch.files);
+  }
+
   bool ShadowlandsADTCodec::saveFromLegacy(
     ShadowlandsADTBackingStore const& backing,
     std::vector<std::uint8_t> const& legacy_adt,
     RetailObjectTransfer::WmoSources const* wmo_sources,
-    derived_save_policy derived)
+    derived_save_policy derived,
+    ForeverSaveOptions const* forever)
   {
+    if (forever)
+      return save_forever(backing, legacy_adt, *forever);
     auto root = rewrite_mcnks(backing.part(ShadowlandsADTPart::Root).bytes, legacy_adt, true);
     auto tex0 = rewrite_mcnks(backing.part(ShadowlandsADTPart::Tex0).bytes, legacy_adt, false);
     auto obj0 = backing.part(ShadowlandsADTPart::Obj0).bytes;

@@ -10,6 +10,7 @@
 #include <noggit/project/CurrentProject.hpp>
 #include <noggit/scoped_blp_texture_reference.hpp>
 #include <noggit/TextureManager.h> // TextureManager, Texture
+#include <noggit/formats/adt/ObjectCoverage.hpp>
 #include <Listfile.hpp>
 
 #include <cassert>
@@ -266,6 +267,18 @@ void Model::finishLoading()
   collision_box_min = header.collision_box_min;
   collision_box_max = header.collision_box_max;
   collision_box_radius = header.collision_box_radius;
+
+  if (header.nBoundingTriangles
+      && Noggit::Application::NoggitApplication::instance()->clientData()->version()
+        == BlizzardArchive::ClientVersion::FOREVER)
+  {
+    placement_collision_bounds = Noggit::Formats::ADT::ObjectCoverage::m2CollisionBounds(
+      std::as_bytes(std::span(f.getBuffer(), f.getSize())), header.ofsBoundingTriangles,
+      header.nBoundingTriangles, header.ofsBoundingVertices, header.nBoundingVertices);
+    placement_collision_valid = placement_collision_bounds.has_value();
+    if (!placement_collision_valid)
+      LogError << "Invalid M2 collision geometry for placement coverage: " << _file_key.stringRepr() << std::endl;
+  }
 
   Flags = header.Flags;
 

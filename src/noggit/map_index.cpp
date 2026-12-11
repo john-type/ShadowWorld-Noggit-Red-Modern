@@ -37,10 +37,30 @@
 #include <QFile>
 #include <QFileInfo>
 
+#include <algorithm>
+#include <array>
 #include <forward_list>
 #include <cstring>
 #include <filesystem>
 #include <sstream>
+
+namespace
+{
+  bool isForeverClient()
+  {
+    return Noggit::Application::NoggitApplication::instance()->clientData()->version()
+      == BlizzardArchive::ClientVersion::FOREVER;
+  }
+
+  bool canSaveForeverCoverage(World* world)
+  {
+    if (!isForeverClient()) return true;
+    auto const& error = world->nativeObjectCoverageError();
+    if (error.empty()) return true;
+    LogError << "[Forever ADT] Save blocked by unresolved object coverage: " << error << std::endl;
+    return false;
+  }
+}
 
 MapIndex::TileRange<false> MapIndex::loaded_tiles()
 {
@@ -122,7 +142,9 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
   std::stringstream filename;
   filename << "World\\Maps\\" << basename << "\\" << basename << ".wdt";
 
-  BlizzardArchive::ClientFile theFile(filename.str(), Noggit::Application::NoggitApplication::instance()->clientData());
+  auto* client = Noggit::Application::NoggitApplication::instance()->clientData();
+  bool const forever = client->version() == BlizzardArchive::ClientVersion::FOREVER;
+  BlizzardArchive::ClientFile theFile(filename.str(), client);
 
   uint32_t fourcc;
   uint32_t size;
@@ -154,7 +176,8 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
   if (!(mphd.flags & FLAG_SHADING))
   {
     mphd.flags |= FLAG_SHADING;
-    changed = true;
+    if (!forever)
+      changed = true;
   }
 
   // - MAIN ----------------------------------------------
@@ -185,7 +208,7 @@ MapIndex::MapIndex (const std::string &pBasename, int map_id, World* world,
 
       mTiles[j][i].onDisc = Noggit::Application::NoggitApplication::instance()->clientData()->existsOnDisk(adt_filename.str());
 
-			if (mTiles[j][i].onDisc)
+			if (mTiles[j][i].onDisc && !forever)
 			{
 				mTiles[j][i].flags |= 1;
 				changed = true;
@@ -240,6 +263,8 @@ void MapIndex::ensureModernWdtInProject()
   // New maps have no archive WDT to copy; serialize the current tile index.
   if (_needs_wdt_creation)
   {
+    if (client_data->version() == BlizzardArchive::ClientVersion::FOREVER)
+      throw std::runtime_error("Creating a Forever WDT and its native tile references is unsupported");
     save();
     return;
   }
@@ -250,6 +275,34 @@ void MapIndex::ensureModernWdtInProject()
   auto const project_wdt_path =
     std::filesystem::path(Noggit::Project::CurrentProject::get()->ProjectPath)
     / BlizzardArchive::ClientData::normalizeFilenameInternal(wdt_filename.str());
+
+  if (client_data->version() == BlizzardArchive::ClientVersion::FOREVER)
+  {
+    BlizzardArchive::ClientFile source(wdt_filename.str(), client_data);
+    Noggit::Formats::RetailWorldTables::Bytes bytes(source.getBuffer(), source.getBuffer() + source.getSize());
+    std::array<std::uint32_t, 4096> tiles;
+    for (int y = 0; y < 64; ++y)
+      for (int x = 0; x < 64; ++x)
+        tiles[y * 64 + x] = mTiles[y][x].flags;
+    auto flags = (mHasAGlobalWMO ? FLAG_GLOBAL_OBJECT : 0)
+      | (mBigAlpha ? FLAG_BIG_ALPHA : 0)
+      | (_sort_models_by_size_class ? FLAG_DOODADS_SORT : 0);
+    Noggit::Formats::RetailWorldTables::validateForeverWdt(bytes, flags, tiles);
+    if (std::filesystem::exists(project_wdt_path))
+      return;
+
+    auto path = QString::fromStdString(project_wdt_path.string());
+    if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+      throw std::runtime_error("Cannot create the Forever WDT project directory");
+    QSaveFile output(path);
+    output.setDirectWriteFallback(false);
+    if (!output.open(QIODevice::WriteOnly)
+        || output.write(bytes.data(), bytes.size()) != qint64(bytes.size()) || !output.commit())
+      throw std::runtime_error("Cannot atomically copy the native Forever WDT");
+    Log << "[WDT Save] Copied the native Forever WDT to the project override: "
+        << wdt_filename.str() << std::endl;
+    return;
+  }
 
   if (std::filesystem::exists(project_wdt_path))
   {
@@ -281,10 +334,13 @@ void MapIndex::ensureModernWdtInProject()
 bool MapIndex::saveall (World* world, derived_save_policy derived)
 {
   world->wait_for_all_tile_updates();
+  if (!canSaveForeverCoverage(world)) return false;
 
   ensureModernWdtInProject();
   if (changed)
     save();
+
+  if (isForeverClient()) return saveForeverLoadedTiles(world, derived, false);
 
   saveMaxUID();
 
@@ -305,8 +361,41 @@ bool MapIndex::saveall (World* world, derived_save_policy derived)
   return success;
 }
 
+bool MapIndex::saveForeverLoadedTiles(World* world, derived_save_policy derived, bool changedOnly)
+{
+  using namespace Noggit::Formats::ADT;
+  ForeverSaveBatch batch;
+  std::vector<MapTile*> processed;
+  for (auto* tile : loaded_tiles())
+  {
+    if (changedOnly && !tile->changed.load()) continue;
+    if (!tile->saveTile(world, derived, &batch)) return false;
+    processed.push_back(tile);
+  }
+  if (!batch.files.empty())
+    ShadowlandsADTCodec::commitForeverSaveBatch(batch);
+  for (auto* tile : processed)
+  {
+    bool const edited = tile->changed.load();
+    tile->completeForeverSave();
+    tile->changed = false;
+    if (edited) world->horizon.update_horizon_tile(tile);
+  }
+  saveMaxUID();
+  return true;
+}
+
 void MapIndex::save()
 {
+  if (isForeverClient())
+  {
+    if (mHasAGlobalWMO)
+      throw std::runtime_error("Editing a global WMO in a Forever WDT is unsupported; the WDT was preserved");
+    ensureModernWdtInProject();
+    changed = false;
+    return;
+  }
+
   std::stringstream filename;
   filename << "World\\Maps\\" << basename << "\\" << basename << ".wdt";
 
@@ -457,10 +546,12 @@ void MapIndex::update_model_tile(const TileIndex& tile, model_update type, Scene
 
   if (type == model_update::add)
   {
+    adt->markForeverObjectEdited(instance->uid);
     adt->add_model(instance);
   }
   else if(type == model_update::remove)
   {
+    adt->markForeverObjectEdited(instance->uid);
     adt->remove_model(instance);
   }
 }
@@ -613,14 +704,27 @@ bool MapIndex::isTileExternal(const TileIndex& tile) const
 bool MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded, derived_save_policy derived)
 {
   world->wait_for_all_tile_updates();
+  if (!canSaveForeverCoverage(world)) return false;
   if (!tile.is_valid() || !mTiles[tile.z][tile.x].tile)
     return false;
+  if (isForeverClient() && !save_unloaded)
+  {
+    auto const* current = mTiles[tile.z][tile.x].tile.get();
+    auto const& current_edits = current->foreverObjectEdits();
+    if (!current_edits.empty())
+      for (auto const* other : loaded_tiles())
+        if (other != current && other->changed.load()
+            && std::any_of(current_edits.begin(), current_edits.end(), [&](auto uid) {
+                 return other->foreverObjectEdits().count(uid) != 0;
+               }))
+          throw std::runtime_error("This object edit affects multiple Forever tiles. Use Save Changed or Save All.");
+  }
   ensureModernWdtInProject();
   if (changed)
     save();
 
 	// save given tile
-	if (save_unloaded)
+	if (save_unloaded && !isForeverClient())
   {
     mTiles[tile.z][tile.x].tile->initEmptyChunks();
     return mTiles[tile.z][tile.x].tile->saveTile(world, derived);
@@ -645,6 +749,7 @@ bool MapIndex::saveTile(const TileIndex& tile, World* world, bool save_unloaded,
 bool MapIndex::saveChanged (World* world, bool save_unloaded, derived_save_policy derived)
 {
   world->wait_for_all_tile_updates();
+  if (!canSaveForeverCoverage(world)) return false;
 
   ensureModernWdtInProject();
 
@@ -666,6 +771,8 @@ bool MapIndex::saveChanged (World* world, bool save_unloaded, derived_save_polic
   {
     save();
   }
+
+  if (isForeverClient()) return saveForeverLoadedTiles(world, derived, true);
 
   bool success = true;
   if (!save_unloaded)
@@ -1725,6 +1832,8 @@ void MapIndex::set_basename(const std::string &pBasename)
 
 void MapIndex::create_empty_wdl() const
 {
+    if (isForeverClient())
+      throw std::runtime_error("Creating a native Forever WDL without a source is unsupported");
     // for new map creation, creates a new WDL with all heights as 0
     std::stringstream filename;
     filename << "World\\Maps\\" << basename << "\\" << basename << ".wdl"; // mapIndex.basename ? 

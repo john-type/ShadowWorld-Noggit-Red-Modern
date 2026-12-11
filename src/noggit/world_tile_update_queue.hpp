@@ -3,12 +3,16 @@
 #pragma once
 
 #include <noggit/map_enums.hpp>
+#include <glm/vec3.hpp>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <span>
+#include <string>
 #include <thread>
 
 class SceneObject;
@@ -32,7 +36,9 @@ namespace Noggit
 
     void wait_for_all_update();
 
-    void queue_update(SceneObject* instance, model_update type);
+    void queue_update(SceneObject* instance, model_update type, bool verify_removal = true);
+    bool load_original_coverage(std::uint32_t uid, std::span<std::array<glm::vec3, 2> const> bounds);
+    std::string coverage_error();
 
   private:
     void process_queue();
@@ -47,5 +53,6 @@ namespace Noggit
     std::unique_ptr<std::thread> _thread;
 
     std::queue<std::unique_ptr<instance_update>> _update_queue;
+    std::string _coverage_error;
   };
 }

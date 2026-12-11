@@ -8,6 +8,7 @@
 #include <glm/gtx/quaternion.hpp>
 #include <glm/gtx/euler_angles.hpp>
 #include <noggit/Misc.h>
+#include <noggit/formats/adt/ObjectCoverage.hpp>
 #include <math/trig.hpp>
 #include <limits>
 
@@ -25,9 +26,10 @@ SceneObject::SceneObject(SceneObjectTypes type, Noggit::NoggitRenderContext cont
   extents[1] = glm::vec3(std::numeric_limits<float>::lowest()); 
 }
 
-bool SceneObject::isInsideRect(std::array<glm::vec3, 2> const* rect) const
+bool SceneObject::isInsideRect(std::array<glm::vec3, 2> const* rect)
 {
-  return misc::rectOverlap(extents.data(), rect->data());
+  auto const coverage = getCoverageExtents();
+  return misc::rectOverlap(coverage.data(), rect->data());
 }
 
 bool SceneObject::isDuplicateOf(SceneObject const& other)
@@ -163,6 +165,27 @@ std::vector<MapTile*> const& SceneObject::getTiles() const
 std::array<glm::vec3, 2> const& SceneObject::getExtents()
 {
   ensureExtents(); return extents;
+}
+
+std::array<glm::vec3, 2> SceneObject::getCoverageExtents()
+{
+  auto const& visual = getExtents();
+  return _coverage_extents.value_or(visual);
+}
+
+std::vector<std::array<glm::vec3, 2>> SceneObject::getOriginalCoverageExtents()
+{
+  std::vector<std::array<glm::vec3, 2>> coverage{getCoverageExtents()};
+  if (_authored_coverage_extents)
+    coverage.push_back(*_authored_coverage_extents);
+  return coverage;
+}
+
+bool SceneObject::hasValidCoverage()
+{
+  auto const* asset = instance_model();
+  return asset && asset->finishedLoading() && !asset->loading_failed()
+    && Noggit::Formats::ADT::ObjectCoverage::valid(getCoverageExtents());
 }
 
 [[nodiscard]]

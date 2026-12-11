@@ -59,12 +59,15 @@ namespace Noggit::Formats::ADT
     // unsupported mesh boundaries or legacy/PBR liquid representations.
     // diagnostics receives all four orientation scores, including on rejection.
     // Explicit repair may also refine already height-updated, coarse meshes;
-    // ordinary saves preserve unchanged authored topology.
+    // ordinary saves preserve unchanged authored topology. Native preservation
+    // patches edited samples and refines their height deltas only. Changed
+    // holes and terrain edits requiring a native liquid rebuild are rejected.
     [[nodiscard]] static std::vector<std::uint8_t> update(
       std::vector<std::uint8_t> const& reference_root,
       std::vector<std::uint8_t> const& original_lod,
       std::vector<std::uint8_t> const& updated_root,
       std::string* diagnostics = nullptr,
-      bool force_refinement = false);
+      bool force_refinement = false,
+      bool preserve_native_samples = false);
   };
 }

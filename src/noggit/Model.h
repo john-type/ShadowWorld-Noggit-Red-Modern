@@ -274,6 +274,10 @@ public:
   glm::vec3 collision_box_max;
   float collision_box_radius;
 
+  // Indexed collision geometry is separate from the model's render bounds.
+  std::optional<std::array<glm::vec3, 2>> placement_collision_bounds;
+  bool placement_collision_valid = true;
+
   uint32_t Flags;
 
   float trans;

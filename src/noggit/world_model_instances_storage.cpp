@@ -202,12 +202,23 @@ namespace Noggit
     // until the synchronous removal below has finished.
     _world->wait_for_all_tile_updates();
     std::vector<TileIndex> fallback_tiles;
+    std::vector<std::array<glm::vec3, 2>> native_coverage;
     {
       std::lock_guard<std::mutex> lock(_mutex);
       if (auto instance = get_instance(uid, false))
       {
         auto* object = std::get<selected_object_type>(*instance);
-        if (object->getTiles().empty())
+        if (_world->usesNativeObjectCoverage())
+        {
+          object->instance_model()->wait_until_loaded();
+          if (!object->hasValidCoverage())
+          {
+            LogError << "Cannot delete object UID " << uid << ": invalid native coverage." << std::endl;
+            return;
+          }
+          native_coverage = object->getOriginalCoverageExtents();
+        }
+        else if (object->getTiles().empty())
         {
           // Retain the old extent-based fallback for an unattached instance.
           // Snapshot indices only; do not keep SceneObject pointers across
@@ -234,6 +245,8 @@ namespace Noggit
     }
     try
     {
+      if (!native_coverage.empty() && !_world->loadOriginalObjectCoverage(uid, native_coverage))
+        return;
       for (auto const& index : fallback_tiles)
       {
         if (!_world->mapIndex.hasTile(index)) continue;
@@ -255,8 +268,8 @@ namespace Noggit
 
     if (auto instance = get_instance(uid, false))
     {
-      _world->updateTilesEntry(instance.value(), model_update::remove);
       auto obj = std::get<selected_object_type>(instance.value());
+      _world->detachObjectFromLoadedTiles(obj);
 
       for (auto& selection_group : _world->_selection_groups)
       {

@@ -16,6 +16,7 @@
 
 #include <array>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,7 @@ namespace math
 
 class MapChunk;
 struct texture_heightmapping_data;
+namespace Noggit::Formats::ADT { struct ForeverSaveBatch; }
 class World;
 
 
@@ -105,10 +107,16 @@ public:
   void getVertexInternal(float x, float z, glm::vec3* v);
 
 	void CropWater();
-  bool saveTile(World* world, derived_save_policy derived = derived_save_policy::rebuild);
+  bool saveTile(World* world, derived_save_policy derived = derived_save_policy::rebuild,
+                Noggit::Formats::ADT::ForeverSaveBatch* batch = nullptr);
+  void completeForeverSave();
+  void markForeverObjectEdited(std::uint32_t uid);
+  std::set<std::uint32_t> const& foreverObjectEdits() const { return _forever_object_edits; }
+  void markForeverLiquidEdited();
 
 private:
-  bool save(World* world, bool save_using_mclq_liquids, derived_save_policy derived);
+  bool save(World* world, bool save_using_mclq_liquids, derived_save_policy derived,
+            Noggit::Formats::ADT::ForeverSaveBatch* batch);
 
 public:
 
@@ -179,6 +187,8 @@ private:
   tile_mode _mode;
   bool _tile_is_being_reloaded;
   bool _new_split_tile = false;
+  bool _forever_liquid_edited = false;
+  std::set<std::uint32_t> _forever_object_edits;
 
   bool _extents_dirty = true;
   bool _combined_extents_dirty = true;

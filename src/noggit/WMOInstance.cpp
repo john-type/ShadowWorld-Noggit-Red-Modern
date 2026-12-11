@@ -10,6 +10,7 @@
 #include <noggit/TextureManager.h>
 #include <noggit/WMO.h> // WMO
 #include <noggit/WMOInstance.h>
+#include <noggit/formats/adt/ObjectCoverage.hpp>
 
 #include <opengl/shader.hpp>
 
@@ -49,6 +50,9 @@ WMOInstance::WMOInstance(BlizzardArchive::Listfile::FileKey const& file_key, ENT
 
   extents[0] = d->extents[0];
   extents[1] = d->extents[1];
+  if (client_data && client_data->version() == BlizzardArchive::ClientVersion::FOREVER
+      && Noggit::Formats::ADT::ObjectCoverage::valid(extents))
+    _authored_coverage_extents = extents;
 
   _need_recalc_extents = true;
   updateTransformMatrix();
@@ -89,6 +93,8 @@ WMOInstance::WMOInstance(WMOInstance&& other) noexcept
   , lowResWmo(other.lowResWmo)
 {
   std::swap(extents, other.extents);
+  std::swap(_coverage_extents, other._coverage_extents);
+  std::swap(_authored_coverage_extents, other._authored_coverage_extents);
   pos = other.pos;
   scale = other.scale;
   dir = other.dir;
@@ -104,6 +110,8 @@ WMOInstance& WMOInstance::operator= (WMOInstance&& other) noexcept
   std::swap(wmo, other.wmo);
   std::swap(pos, other.pos);
   std::swap(extents, other.extents);
+  std::swap(_coverage_extents, other._coverage_extents);
+  std::swap(_authored_coverage_extents, other._authored_coverage_extents);
   std::swap(group_extents, other.group_extents);
   std::swap(dir, other.dir);
   std::swap(uid, other.uid);
@@ -371,6 +379,7 @@ void WMOInstance::recalcExtents()
       return;
   }
 
+  _coverage_extents.reset();
   if (wmo->loading_failed())
   {
       extents[0] = extents[1] = pos;
@@ -415,6 +424,21 @@ void WMOInstance::recalcExtents()
 
   extents[0] = wmo_aabb.min;
   extents[1] = wmo_aabb.max;
+
+  auto const* client = Noggit::Application::NoggitApplication::instance()->clientData();
+  if (client && client->version() == BlizzardArchive::ClientVersion::FOREVER)
+  {
+    namespace Coverage = Noggit::Formats::ADT::ObjectCoverage;
+    _coverage_extents = extents;
+    for (auto const& group : wmo->groups)
+    {
+      // MOPY collision faces index the same MOVT array as render faces.
+      // Include its measured bounds even if they extend outside MOGP bounds.
+      Coverage::Bounds const vertices{group.VertexBoxMin, group.VertexBoxMax};
+      if (Coverage::valid(vertices))
+        Coverage::include(*_coverage_extents, Coverage::transform(vertices, _transform_mat, false));
+    }
+  }
 
   bounding_radius = glm::distance(wmo->extents[1], wmo->extents[0]) * scale / 2.0f;
 

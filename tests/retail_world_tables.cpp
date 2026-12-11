@@ -39,6 +39,19 @@ int main(int argc, char** argv)
   check(read(result,main+8)==1 && read(result,maid)==999 && read(result,unknown)==333);
   auto damaged=wdt; damaged.pop_back(); rejects([&]{updateWdt(damaged,0,tiles);});
 
+  auto foreverWdt=wdt;
+  put(foreverWdt,add(foreverWdt,"MAI2",131072),0x2378);
+  std::array<std::uint32_t,4096> foreverTiles{};
+  foreverTiles[0]=1;
+  validateForeverWdt(foreverWdt,0xa,foreverTiles);
+  validateForeverWdt(foreverWdt,0x8,foreverTiles); // Rendering shading is immaterial.
+  rejects([&]{validateForeverWdt(foreverWdt,0xe,foreverTiles);});
+  foreverTiles[1]=1;
+  rejects([&]{validateForeverWdt(foreverWdt,0xa,foreverTiles);});
+  foreverTiles[1]=0;
+  auto truncatedForeverWdt=foreverWdt; truncatedForeverWdt.pop_back();
+  rejects([&]{validateForeverWdt(truncatedForeverWdt,0xa,foreverTiles);});
+
   Bytes wdl;
   put(wdl,add(wdl,"MVER",4),18);
   auto objects=add(wdl,"MSSO",16); put(wdl,objects,987);
@@ -167,6 +180,62 @@ int main(int argc, char** argv)
   invalidRoot=root; invalidRoot.resize(invalidRoot.size()-136);
   rejects([&]{wdlHoles(invalidRoot);});
 
+  // Forever has tile-local MAOE before MAHO and opaque global object tables.
+  Bytes foreverWdl;
+  put(foreverWdl,add(foreverWdl,"MVER",4),18);
+  for (auto name : {"MLDD","MLDX","MLMD","MLMX"})
+    put(foreverWdl,add(foreverWdl,name,4),0x87654321);
+  auto table=add(foreverWdl,"MAOF",16384);
+  auto firstMare=add(foreverWdl,"MARE",1090); put(foreverWdl,table,firstMare-8);
+  auto firstMaeo=add(foreverWdl,"MAOE",32); put(foreverWdl,firstMaeo,0x12345678);
+  auto firstMaho=add(foreverWdl,"MAHO",32); put(foreverWdl,firstMaho,0x1);
+  auto secondMare=add(foreverWdl,"MARE",1090); put(foreverWdl,table+4,secondMare-8);
+  put(foreverWdl,add(foreverWdl,"TEST",4),0xaafface);
+  auto sourceOffsets=foreverWdlOffsets(foreverWdl);
+  check(sourceOffsets.size()==2 && sourceOffsets.at(0).holes==firstMaho && !sourceOffsets.at(1).holes);
+  auto badForever=foreverWdl; badForever.resize(badForever.size()+64);
+  rejects([&]{foreverWdlOffsets(badForever);}); // Reject the inherited zero tail.
+  badForever=foreverWdl; put(badForever,table+4,firstMare-8);
+  rejects([&]{foreverWdlOffsets(badForever);});
+  badForever=foreverWdl; put(badForever,table+4,0);
+  rejects([&]{foreverWdlOffsets(badForever);});
+  badForever=foreverWdl; put(badForever,table+4,secondMare);
+  rejects([&]{foreverWdlOffsets(badForever);});
+  badForever=foreverWdl; put(badForever,firstMaeo-4,30);
+  rejects([&]{foreverWdlOffsets(badForever);});
+
+  auto beforeTerrain=foreverHorizonTerrain(terrain);
+  auto afterTerrain=beforeTerrain;
+  afterTerrain[0].samples[4]=109;
+  afterTerrain[0].minimum=-30.5f;
+  afterTerrain[1].highResolutionHoles=true;
+  afterTerrain[1].holes=~std::uint64_t{0};
+  auto scopePatch=foreverWdl;
+  updateForeverWdlTile(scopePatch,sourceOffsets,0,beforeTerrain,beforeTerrain,true,true);
+  check(scopePatch==foreverWdl); // Unchanged ROOT leaves established native samples intact.
+  updateForeverWdlTile(scopePatch,sourceOffsets,0,beforeTerrain,afterTerrain,true,false);
+  check(read(scopePatch,firstMare+578)==109 && read(scopePatch,firstMaho)==1);
+  for (std::size_t i=0;i<scopePatch.size();++i)
+    if (i<firstMare+578 || i>=firstMare+580) check(scopePatch[i]==foreverWdl[i]);
+  updateForeverWdlTile(scopePatch,sourceOffsets,0,beforeTerrain,afterTerrain,false,true);
+  check(read(scopePatch,firstMare+578)==109 && read(scopePatch,firstMaho)==3);
+  for (std::size_t i=0;i<scopePatch.size();++i)
+    if (i!=firstMaho && (i<firstMare+578 || i>=firstMare+580)) check(scopePatch[i]==foreverWdl[i]);
+  auto scoped=scopePatch;
+  rejects([&]{updateForeverWdlTile(scopePatch,sourceOffsets,1,beforeTerrain,afterTerrain,true,true);});
+  check(scopePatch==scoped);
+
+  auto foreverOcc=originalOcc;
+  lowerForeverOcclusionTile(foreverOcc,oiOffsets,29*64+33,beforeTerrain,afterTerrain,true,true);
+  for (unsigned i=0;i<289;++i)
+  {
+    std::int16_t value;
+    std::memcpy(&value,foreverOcc.data()+oh+i*2,2);
+    bool holeCorner=i==1 || i==2 || i==18 || i==19;
+    check(value==(holeCorner ? -32768 : (i==0 || i==17 ? -31 : 200)));
+  }
+  check(std::equal(foreverOcc.begin()+oh+578,foreverOcc.end(),originalOcc.begin()+oh+578));
+
   check(wdlHeight(32767.0f)==32767 && wdlHeight(-32768.0f)==-32768);
   check(wdlHeight(12.75f)==12 && wdlHeight(-12.75f)==-12);
   check(wdlHeight(std::nextafter(32767.0f,0.0f))==32766);
@@ -176,7 +245,7 @@ int main(int argc, char** argv)
   rejects([&]{wdlHeight(std::numeric_limits<float>::quiet_NaN());});
   rejects([&]{wdlHeight(std::numeric_limits<float>::infinity());});
   rejects([&]{wdlHeight(-std::numeric_limits<float>::infinity());});
-  if (argc == 3)
+  if (argc >= 3)
   {
     auto load = [](char const* path) {
       std::ifstream f(path, std::ios::binary);
@@ -188,6 +257,8 @@ int main(int argc, char** argv)
     auto realMain=required(list,"MAIN",32768);
     auto realMphd=required(list,"MPHD",32);
     for (unsigned i=0;i<4096;++i) tiles[i]=read(realWdt,realMain.payload+i*8);
+    std::copy(tiles.begin(),tiles.end(),foreverTiles.begin());
+    validateForeverWdt(realWdt,read(realWdt,realMphd.payload),foreverTiles);
     check(updateWdt(realWdt,read(realWdt,realMphd.payload),tiles)==realWdt);
     auto realWdl=load(argv[2]); auto original=realWdl;
     auto realOffsets=wdlOffsets(realWdl);
@@ -200,6 +271,40 @@ int main(int argc, char** argv)
       updateWdlTile(realWdl,realOffsets,tile,outer,inner,originalHoles);
     }
     check(realWdl==original);
+    auto nativeOffsets=foreverWdlOffsets(original);
+    check(nativeOffsets.size()==realOffsets.size());
+    for (auto const& [tile,p] : nativeOffsets) check(p.holes.has_value());
+    if (argc >= 4)
+    {
+      auto nativeRoot=load(argv[3]);
+      auto nativeTerrain=foreverHorizonTerrain(nativeRoot);
+      auto edited=nativeTerrain;
+      edited[0].samples[4]+=2.0f;
+      constexpr unsigned tile=28*64+31;
+      updateForeverWdlTile(realWdl,nativeOffsets,tile,nativeTerrain,nativeTerrain,true,true);
+      check(realWdl==original);
+      updateForeverWdlTile(realWdl,nativeOffsets,tile,nativeTerrain,edited,true,false);
+      auto editedSample=nativeOffsets.at(tile).heights+578;
+      check(realWdl!=original && realWdl.size()==original.size());
+      for (std::size_t i=0;i<realWdl.size();++i)
+        if (i<editedSample || i>=editedSample+2) check(realWdl[i]==original[i]);
+      if (argc >= 6)
+      {
+        auto nativeOcc=load(argv[5]);
+        auto originalNativeOcc=nativeOcc;
+        auto nativeOccOffsets=occlusionOffsets(nativeOcc);
+        check(nativeOccOffsets.size()==nativeOffsets.size());
+        auto offset=nativeOccOffsets.at(tile);
+        edited[0].minimum=-500.0f;
+        lowerForeverOcclusionTile(nativeOcc,nativeOccOffsets,tile,nativeTerrain,edited,true,false);
+        check(nativeOcc!=originalNativeOcc && nativeOcc.size()==originalNativeOcc.size());
+        for (std::size_t i=0;i<nativeOcc.size();++i)
+          if ((i<offset || i>=offset+4) && (i<offset+34 || i>=offset+38))
+            check(nativeOcc[i]==originalNativeOcc[i]);
+      }
+    }
+    if (argc >= 5 && std::string_view(argv[4]) != "-")
+      rejects([&]{foreverWdlOffsets(load(argv[4]));});
     std::cout << "Real WDT/WDL identity check passed; tiles=" << realOffsets.size() << '\n';
   }
   std::cout << "Retail WDT metadata and scoped WDL heights/holes checks passed\n";

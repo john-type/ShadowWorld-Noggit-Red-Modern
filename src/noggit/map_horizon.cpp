@@ -116,7 +116,9 @@ map_horizon::map_horizon(const std::string& basename, World * const world)
     return;
   }
 
-  BlizzardArchive::ClientFile wdl_file (_filename, Application::NoggitApplication::instance()->clientData());
+  auto* client = Application::NoggitApplication::instance()->clientData();
+  bool const forever = client->version() == BlizzardArchive::ClientVersion::FOREVER;
+  BlizzardArchive::ClientFile wdl_file(_filename, client);
 
   uint32_t fourcc;
   uint32_t size;
@@ -208,6 +210,16 @@ map_horizon::map_horizon(const std::string& basename, World * const world)
             if (wdl_file.getPos() < wdl_file.getSize())
             {
                 wdl_file.read(&fourcc, 4);
+                if (forever && fourcc == 'MAOE')
+                {
+                    wdl_file.read(&size, 4);
+                    if (size != 32 || size > wdl_file.getSize() - wdl_file.getPos())
+                        throw std::runtime_error("Invalid Forever WDL MAOE");
+                    wdl_file.seekRelative(size);
+                    if (wdl_file.getPos() == wdl_file.getSize())
+                        continue;
+                    wdl_file.read(&fourcc, 4);
+                }
                 if (fourcc == 'MAHO')
                 {
                     wdl_file.read(&size, 4);
@@ -393,6 +405,8 @@ void map_horizon::update_horizon_tile(MapTile* mTile)
                 updated->height_16[i][j] = getWdlheight(mTile, x + CHUNKSIZE / 2.0f, y + CHUNKSIZE / 2.0f);
         }
     }
+    bool const forever = Application::NoggitApplication::instance()->clientData()->version()
+      == BlizzardArchive::ClientVersion::FOREVER;
     // Holes
     for (int i = 0; i < 16; ++i)
     {
@@ -405,9 +419,10 @@ void map_horizon::update_horizon_tile(MapTile* mTile)
                 continue;
             // the ordering seems to be : short array = Y axis, flags values = X axis and the values are for a whole chunk.
 
-            std::bitset<16> holeBits(chunk->getHoleMask());
-
-            if (holeBits.count() == 16) // if all holes are set in a chunk
+            bool const fullyEmpty = forever && chunk->header_flags.flags.high_res_holes
+              ? chunk->getHighResHoleMask() == ~std::uint64_t{0}
+              : chunk->getHoleMask() == 0xffffu;
+            if (fullyEmpty)
                 wdlHoleMask.set(j, true);
         }
         updated->holes[i] = static_cast<int16_t>(wdlHoleMask.to_ulong());
@@ -417,6 +432,59 @@ void map_horizon::update_horizon_tile(MapTile* mTile)
     update_minimap_tile(tile_index.z, tile_index.x, true);
 }
 
+map_horizon::HorizonFiles map_horizon::prepareForeverSave(
+  TileIndex const& tile, std::vector<std::uint8_t> const& originalRoot,
+  std::vector<std::uint8_t> const& updatedRoot, bool heightChanged, bool holesChanged,
+  HorizonFiles const* staged) const
+{
+  if (!heightChanged && !holesChanged) return {};
+  if (!tile.is_valid()) throw std::runtime_error("Invalid Forever WDL tile");
+
+  namespace Tables = Noggit::Formats::RetailWorldTables;
+  auto* client = Application::NoggitApplication::instance()->clientData();
+  auto load = [&](BlizzardArchive::Listfile::FileKey const& key) {
+    if (staged)
+    {
+      auto name = BlizzardArchive::ClientData::normalizeFilenameInternal(key.filepath());
+      for (auto const& [path, bytes] : *staged)
+        if (BlizzardArchive::ClientData::normalizeFilenameInternal(path) == name)
+          return Tables::Bytes(bytes.begin(), bytes.end());
+    }
+    BlizzardArchive::ClientFile source(key, client);
+    return Tables::Bytes(source.getBuffer(), source.getBuffer() + source.getSize());
+  };
+  auto before = Tables::foreverHorizonTerrain({originalRoot.begin(), originalRoot.end()});
+  auto after = Tables::foreverHorizonTerrain({updatedRoot.begin(), updatedRoot.end()});
+  auto const index = tile.z * 64 + tile.x;
+
+  auto originalWdl = load(_filename);
+  auto wdl = originalWdl;
+  auto offsets = Tables::foreverWdlOffsets(wdl);
+  Tables::updateForeverWdlTile(wdl, offsets, index, before, after, heightChanged, holesChanged);
+
+  HorizonFiles outputs;
+  if (wdl != originalWdl)
+    outputs.emplace_back(_filename, std::vector<std::uint8_t>(wdl.begin(), wdl.end()));
+
+  auto const mapPath = _filename.substr(0, _filename.size() - 4);
+  auto wdt = load(mapPath + ".wdt");
+  auto mphd = Tables::required(Tables::foreverChunks(wdt), "MPHD", 32);
+  auto occId = Tables::read(wdt, mphd.payload + 8);
+  if (occId)
+  {
+    auto name = mapPath + "_occ.wdt";
+    auto original = load(BlizzardArchive::Listfile::FileKey(name, occId));
+    Tables::foreverChunks(original);
+    auto occlusion = original;
+    auto occlusionOffsets = Tables::occlusionOffsets(occlusion);
+    Tables::lowerForeverOcclusionTile(occlusion, occlusionOffsets, index, before, after,
+                                       heightChanged, holesChanged);
+    if (occlusion != original)
+      outputs.emplace_back(std::move(name), std::vector<std::uint8_t>(occlusion.begin(), occlusion.end()));
+  }
+  return outputs;
+}
+
 void map_horizon::save_wdl(World* world, bool regenerate, std::vector<TileIndex> const* scope)
 {
     world->wait_for_all_tile_updates();
@@ -424,6 +492,13 @@ void map_horizon::save_wdl(World* world, bool regenerate, std::vector<TileIndex>
     std::stringstream filename;
     filename << "World\\Maps\\" << world->basename << "\\" << world->basename << ".wdl";
     auto* client = Noggit::Application::NoggitApplication::instance()->clientData();
+    if (client->version() == BlizzardArchive::ClientVersion::FOREVER)
+    {
+      constexpr auto reason = "Standalone Forever WDL generation is unsupported. Save height or hole edits to update the native WDL.";
+      if (regenerate || scope) throw std::runtime_error(reason);
+      LogError << reason << std::endl;
+      return;
+    }
     if (client->version() == BlizzardArchive::ClientVersion::RETAIL)
     {
       if (scope && scope->empty()) return;
@@ -650,9 +725,7 @@ void map_horizon::save_wdl(World* world, bool regenerate, std::vector<TileIndex>
                     bool unload = !world->mapIndex.tileLoaded(index) && !world->mapIndex.tileAwaitingLoading(index);
                     MapTile* mTile = world->mapIndex.loadTile(index, false, false, false);
                     if (!mTile)
-                    {
-                        continue;
-                    }
+                        throw std::runtime_error("Cannot load terrain for WDL generation");
 
                     auto nloadedtiles = world->mapIndex.getNLoadedTiles();
 
@@ -667,10 +740,7 @@ void map_horizon::save_wdl(World* world, bool regenerate, std::vector<TileIndex>
                     horizon_tile = get_horizon_tile(y, x);
                 }
                 if (!horizon_tile)
-                {
-                    return; // failed to generate data somehow
-                    LogError << "Failed to generate the WDL file." << std::endl;
-                }
+                    throw std::runtime_error("Failed to generate WDL terrain data");
 
                 wdlFile.Insert(mareoffset, sizeof(Noggit::map_horizon_tile::height_17), reinterpret_cast<char*>(&horizon_tile->height_17));
                 mareoffset += sizeof(Noggit::map_horizon_tile::height_17);
@@ -682,7 +752,6 @@ void map_horizon::save_wdl(World* world, bool regenerate, std::vector<TileIndex>
                 wdlFile.Extend(8);
                 SetChunkHeader(wdlFile, mareoffset, 'MAHO', (2 * 16)); // 1 hole mask for each chunk
                 mareoffset += 8;
-                wdlFile.Extend(32);
                 for (int i = 0; i < 16; ++i)
                 {
                     wdlFile.Insert(mareoffset, 2, (char*)&horizon_tile->holes[i]);
@@ -692,9 +761,12 @@ void map_horizon::save_wdl(World* world, bool regenerate, std::vector<TileIndex>
             curPos += 4;
         }
     }
+    auto bytes = wdlFile.all_data();
+    if (bytes.size() != mareoffset)
+      throw std::runtime_error("Generated WDL length does not match its tile records");
     BlizzardArchive::ClientFile f(filename.str(), Noggit::Application::NoggitApplication::instance()->clientData(),
     BlizzardArchive::ClientFile::NEW_FILE);
-    f.setBuffer(wdlFile.all_data());
+    f.setBuffer(bytes);
     f.save();
     f.close();
 

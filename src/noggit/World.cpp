@@ -954,6 +954,8 @@ void World::snap_selected_models_to_the_ground()
     }
 
     auto& obj = std::get<selected_object_type>(entry);
+    if (usesNativeObjectCoverage())
+      updateTilesEntry(entry, model_update::remove);
     NOGGIT_CUR_ACTION->registerObjectTransformed(obj);
     glm::vec3& pos = obj->pos;
 
@@ -2310,6 +2312,13 @@ void World::convert_alphamap(QProgressDialog* progress_dialog, bool to_big_alpha
 {
   ZoneScoped;
 
+  if (usesNativeObjectCoverage())
+  {
+    QMessageBox::warning(progress_dialog, "Alpha format unchanged",
+      "Changing a Forever map's alpha format requires a native WDT change. This project keeps the original format.");
+    return;
+  }
+
   if (to_big_alpha == mapIndex.hasBigAlpha())
   {
     return;
@@ -2726,6 +2735,27 @@ unsigned int World::getMapID() const
 {
   ZoneScoped;
   return mapIndex._map_id;
+}
+
+bool World::usesNativeObjectCoverage() const
+{
+  auto const* client = Noggit::Application::NoggitApplication::instance()->clientData();
+  return client && client->version() == BlizzardArchive::ClientVersion::FOREVER;
+}
+
+bool World::loadOriginalObjectCoverage(std::uint32_t uid, std::span<std::array<glm::vec3, 2> const> bounds)
+{
+  return _tile_update_queue.load_original_coverage(uid, bounds);
+}
+
+void World::detachObjectFromLoadedTiles(SceneObject* object)
+{
+  _tile_update_queue.queue_update(object, model_update::remove, false);
+}
+
+std::string World::nativeObjectCoverageError()
+{
+  return _tile_update_queue.coverage_error();
 }
 
 void World::clearTextures(glm::vec3 const& pos)

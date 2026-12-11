@@ -126,19 +126,25 @@ namespace Noggit::Formats::ADT
           }
       return result;
     }
-    void validate_preserved_topology(Bytes const& before, Bytes const& after)
+    bool validate_preserved_topology(Bytes const& before, Bytes const& after)
     {
       auto old_chunks = chunks(before, 0, before.size()), new_chunks = chunks(after, 0, after.size());
       std::vector<Chunk> a, b;
       for (auto const& c : old_chunks) if (c.name == "MCNK") a.push_back(c);
       for (auto const& c : new_chunks) if (c.name == "MCNK") b.push_back(c);
+      bool has_legacy_liquid = false;
       // read_heights has already validated both grids and their headers.
       for (std::size_t i = 0; i < a.size(); ++i)
       {
+        auto const old_subchunks = chunks(before, a[i].offset + 128, a[i].offset + a[i].size);
+        auto const new_subchunks = chunks(after, b[i].offset + 128, b[i].offset + b[i].size);
         // With MH2O the legacy MCNK liquid flags do not describe its layers.
-        unchanged_liquid(before, chunks(before, a[i].offset + 128, a[i].offset + a[i].size),
-          after, chunks(after, b[i].offset + 128, b[i].offset + b[i].size), "MCLQ");
+        unchanged_liquid(before, old_subchunks, after, new_subchunks, "MCLQ");
+        has_legacy_liquid |= std::any_of(old_subchunks.begin(), old_subchunks.end(), [](Chunk const& c) {
+          return c.name == "MCLQ" && c.size != 0;
+        });
       }
+      return has_legacy_liquid;
     }
     std::vector<float> build(Heights const& heights, std::vector<std::uint16_t> const& skirts,
                              std::size_t count, int layout)
@@ -293,7 +299,8 @@ namespace Noggit::Formats::ADT
     // Cut patches at whole-cell boundaries before filling solid cells. Keeping
     // the fixed MLVH grid avoids fractional vertices at clipped triangle edges.
     std::size_t rebuild_lod_mesh(Bytes& lod, Holes const& holes, bool masks_changed,
-                                bool refine_heights, std::size_t& refined_triangles,
+                                bool refine_heights, std::vector<double> const* sample_deltas,
+                                std::size_t& refined_triangles,
                                 std::size_t& cut_triangles)
     {
       auto all = chunks(lod, 0, lod.size());
@@ -302,7 +309,8 @@ namespace Noggit::Formats::ADT
       });
       if (!has_mesh)
       {
-        if (masks_changed) throw std::runtime_error("Cannot rebuild LOD holes without MLND/MLVI/MLLL.");
+        if (masks_changed || (refine_heights && sample_deltas))
+          throw std::runtime_error("Cannot rebuild LOD geometry without MLND/MLVI/MLLL.");
         return 0;
       }
       auto nc = required(all, "MLND"), ic = required(all, "MLVI"), lc = required(all, "MLLL");
@@ -462,7 +470,7 @@ namespace Noggit::Formats::ADT
         {
           auto const& t = triangles[i];
           auto a = point(t[0]), b = point(t[1]), c = point(t[2]);
-          for (int y = std::min({a.y,b.y,c.y})/2; y < (std::max({a.y,b.y,c.y})+1)/2 && !cut[i]; ++y)
+          for (int y = std::min({a.y,b.y,c.y})/2; !sample_deltas && y < (std::max({a.y,b.y,c.y})+1)/2 && !cut[i]; ++y)
             for (int x = std::min({a.x,b.x,c.x})/2; x < (std::max({a.x,b.x,c.x})+1)/2; ++x)
             {
               if (!holes[y*128+x]) continue;
@@ -516,7 +524,7 @@ namespace Noggit::Formats::ADT
           }
           retained.push_back(t);
           for (int e = 0; e < 3; ++e) ++edge_counts[std::minmax(t[e],t[(e+1)%3])];
-          for (int y = std::min({a.y,b.y,c.y})/2; y < (std::max({a.y,b.y,c.y})+1)/2; ++y)
+          for (int y = std::min({a.y,b.y,c.y})/2; !sample_deltas && y < (std::max({a.y,b.y,c.y})+1)/2; ++y)
             for (int x = std::min({a.x,b.x,c.x})/2; x < (std::max({a.x,b.x,c.x})+1)/2; ++x)
             {
               Point q{x*2+1,y*2+1};
@@ -525,7 +533,7 @@ namespace Noggit::Formats::ADT
             }
         }
         triangles = std::move(retained);
-        for (int y = n.y; y < n.y+n.side; ++y)
+        for (int y = n.y; !sample_deltas && y < n.y+n.side; ++y)
           for (int x = n.x; x < n.x+n.side; ++x)
             if (!covered[y*128+x] && !holes[y*128+x])
             {
@@ -627,6 +635,11 @@ namespace Noggit::Formats::ADT
       if (refine_heights)
         for (int level = 0; level < 4; ++level)
         {
+          // Native triangulation can intentionally approximate unchanged
+          // samples. Only refine interpolation error introduced by this edit.
+          auto height_at = [&](int v) {
+            return sample_deltas ? (*sample_deltas)[v] : f32(lod, hc.offset + v * 4);
+          };
           constexpr double tolerances[]{8.0,4.0,2.0,1.0};
           std::size_t original_triangles = 0;
           for (std::size_t ni = 0; ni < nodes.size(); ++ni)
@@ -646,8 +659,7 @@ namespace Noggit::Formats::ADT
                 auto a = point(input[i]), b = point(input[i+1]), c = point(input[i+2]);
                 auto const area = cross(a,b,c);
                 if (area >= 0) throw std::runtime_error("Invalid LOD triangle during height refinement.");
-                double const za = f32(lod,hc.offset+input[i]*4), zb = f32(lod,hc.offset+input[i+1]*4),
-                             zc = f32(lod,hc.offset+input[i+2]*4);
+                double const za = height_at(input[i]), zb = height_at(input[i+1]), zc = height_at(input[i+2]);
                 double worst = tolerances[level];
                 int chosen = -1;
                 for (int y = std::min({a.y,b.y,c.y}); y <= std::max({a.y,b.y,c.y}); ++y)
@@ -658,7 +670,7 @@ namespace Noggit::Formats::ADT
                     if (cross(a,b,p)>0 || cross(b,c,p)>0 || cross(c,a,p)>0) continue;
                     auto v = (x&1) ? 129*129+(y/2)*128+x/2 : (y/2)*129+x/2;
                     auto const wa = double(cross(b,c,p))/area, wb = double(cross(c,a,p))/area;
-                    auto const error = std::abs(f32(lod,hc.offset+v*4)-(wa*za+wb*zb+(1-wa-wb)*zc));
+                    auto const error = std::abs(height_at(v)-(wa*za+wb*zb+(1-wa-wb)*zc));
                     if (error > worst) { worst = error; chosen = v; }
                   }
                 selected[ni].push_back(chosen);
@@ -726,12 +738,20 @@ namespace Noggit::Formats::ADT
         skirt_vertices.emplace(base,vertex);
         skirt_bases.emplace(vertex,base);
       }
+      bool checked_native_skirt_depth = false;
       auto skirt_vertex = [&](std::uint16_t base) {
         auto it = skirt_vertices.find(base);
         if (it != skirt_vertices.end()) return it->second;
         auto index = hc.size/4+extra_heights.size()/4;
         if (index > 0xffff || sc.size/2 != hc.size/4-grid_count)
           throw std::runtime_error("Cannot extend LOD skirt vertex table.");
+        if (sample_deltas && !checked_native_skirt_depth)
+        {
+          for (auto const& [skirt, grid] : skirt_bases)
+            if (std::abs(f32(lod, hc.offset + grid * 4) - f32(lod, hc.offset + skirt * 4) - 32.0f) > 0.001f)
+              throw std::runtime_error("Cannot extend a native LOD skirt with an unknown depth.");
+          checked_native_skirt_depth = true;
+        }
         auto id = static_cast<std::uint16_t>(index);
         extra_skirts.push_back(base&255); extra_skirts.push_back(base>>8);
         auto p = extra_heights.size();
@@ -799,7 +819,7 @@ namespace Noggit::Formats::ADT
             return holes[y*128+x];
           };
           bool touches_hole = false;
-          if (border)
+          if (border && !sample_deltas)
           {
             int steps = (std::abs(v.x-u.x)+std::abs(v.y-u.y))/2;
             for (int step = 0; step < steps; ++step)
@@ -943,14 +963,14 @@ namespace Noggit::Formats::ADT
 
   std::vector<std::uint8_t> TerrainLodUpdater::update(
     Bytes const& reference_root, Bytes const& original_lod, Bytes const& updated_root,
-    std::string* diagnostics, bool force_refinement)
+    std::string* diagnostics, bool force_refinement, bool preserve_native_samples)
   {
     if (diagnostics) diagnostics->clear();
     auto const samples = read_lod_samples(original_lod);
     auto const count = samples.values.size();
     auto before = read_heights(reference_root);
     auto after = read_heights(updated_root);
-    validate_preserved_topology(reference_root, updated_root);
+    bool const has_legacy_liquid = validate_preserved_topology(reference_root, updated_root);
     auto const inspection = inspect_reference(reference_root, before, samples);
     auto const& details = inspection.diagnostics;
     if (diagnostics) *diagnostics = details;
@@ -958,28 +978,83 @@ namespace Noggit::Formats::ADT
     auto const layout = best_layout(inspection);
     auto output = build(after, samples.skirts, count, layout);
     auto const holes = read_holes(updated_root, layout);
+    auto const previous = build(before, samples.skirts, count, layout);
+    bool const masks_changed = holes != read_holes(reference_root, layout);
+    constexpr double native_height_epsilon = 0.00001;
     for (int candidate = 0; candidate < 4; ++candidate)
     {
       if (candidate == layout || !(inspection.candidate_layouts & (1u << candidate))) continue;
       auto alternative = build(after, samples.skirts, count, candidate);
       if (!equivalent_heights(output, alternative))
         throw std::runtime_error("Ambiguous LOD orientation produces different heights: " + details);
+      if (preserve_native_samples)
+      {
+        auto const alternative_previous = build(before, samples.skirts, count, candidate);
+        for (std::size_t i = 0; i < grid_count; ++i)
+        {
+          bool const changed = std::abs(double(output[i]) - previous[i]) > native_height_epsilon;
+          bool const alternative_changed = std::abs(double(alternative[i]) - alternative_previous[i]) > native_height_epsilon;
+          if (changed != alternative_changed || (changed && std::abs(double(output[i]) - alternative[i]) > native_height_epsilon))
+            throw std::runtime_error("Ambiguous native LOD orientation produces different edits: " + details);
+        }
+      }
       if (holes != read_holes(updated_root, candidate))
         throw std::runtime_error("Ambiguous LOD orientation produces different hole masks: " + details);
     }
     auto result = original_lod;
-    // An unchanged flat/noisy reference has no unique orientation. Retain its
-    // already equivalent samples, avoiding byte churn on repeated updates.
-    if (!(inspection.equivalent_layouts && before == after && equivalent_heights(samples.values, output)))
-      for (std::size_t i = 0; i < count; ++i) put_float(result, samples.heights.offset + i * 4, output[i]);
-    auto const previous = build(before, samples.skirts, count, layout);
-    auto const translation = double(output[0])-previous[0];
+    std::vector<double> sample_deltas;
     bool shape_changed = false;
-    for (std::size_t i = 1; i < grid_count; ++i)
-      shape_changed |= std::abs((double(output[i])-previous[i])-translation) > 0.001;
+    if (preserve_native_samples)
+    {
+      if (masks_changed)
+        throw std::runtime_error("Rebuilding edited holes in native LOD is unsupported.");
+      auto const old_chunks = chunks(reference_root, 0, reference_root.size());
+      auto const new_chunks = chunks(updated_root, 0, updated_root.size());
+      unchanged_liquid(reference_root, old_chunks, updated_root, new_chunks, "MH2O");
+
+      sample_deltas.resize(grid_count);
+      std::size_t edited_samples = 0;
+      for (std::size_t i = 0; i < grid_count; ++i)
+      {
+        if (std::abs(double(output[i]) - previous[i]) <= native_height_epsilon) continue;
+        ++edited_samples;
+        sample_deltas[i] = double(output[i]) - samples.values[i];
+        put_float(result, samples.heights.offset + i * 4, output[i]);
+      }
+      if (!edited_samples) return result;
+
+      bool const has_native_liquid = has_legacy_liquid
+        || std::any_of(old_chunks.begin(), old_chunks.end(), [](Chunk const& c) { return c.name == "MH2O"; })
+        || std::any_of(samples.chunks.begin(), samples.chunks.end(), [](Chunk const& c) {
+          return c.name == "MLLD" || c.name == "MLLN" || c.name == "MLLI" || c.name == "MLLV";
+        });
+      if (has_native_liquid)
+        throw std::runtime_error("Terrain height edits requiring a native LOD liquid rebuild are unsupported.");
+
+      for (std::size_t i = 0; i < samples.skirts.size(); ++i)
+      {
+        double const delta = sample_deltas[samples.skirts[i]];
+        if (delta != 0.0)
+          put_float(result, samples.heights.offset + (grid_count + i) * 4,
+                    static_cast<float>(samples.values[grid_count + i] + delta));
+      }
+      shape_changed = std::any_of(sample_deltas.begin() + 1, sample_deltas.end(), [&](double delta) {
+        return std::abs(delta - sample_deltas.front()) > 0.001;
+      });
+      if (diagnostics) *diagnostics += "; patched native terrain samples=" + std::to_string(edited_samples);
+    }
+    else
+    {
+      // Retain already equivalent samples for an unchanged flat/noisy reference.
+      if (!(inspection.equivalent_layouts && before == after && equivalent_heights(samples.values, output)))
+        for (std::size_t i = 0; i < count; ++i) put_float(result, samples.heights.offset + i * 4, output[i]);
+      auto const translation = double(output[0])-previous[0];
+      for (std::size_t i = 1; i < grid_count; ++i)
+        shape_changed |= std::abs((double(output[i])-previous[i])-translation) > 0.001;
+    }
     std::size_t refined = 0, cut = 0;
-    auto filled = rebuild_lod_mesh(result, holes, holes != read_holes(reference_root, layout),
-                                  shape_changed || force_refinement, refined, cut);
+    auto filled = rebuild_lod_mesh(result, holes, masks_changed, shape_changed || force_refinement,
+                                  preserve_native_samples ? &sample_deltas : nullptr, refined, cut);
     // MLHD terrain bounds include skirt vertices, including appended ones.
     auto const rebuilt_chunks = chunks(result, 0, result.size());
     auto const final_heights = required(rebuilt_chunks, "MLVH");
@@ -997,6 +1072,7 @@ namespace Noggit::Formats::ADT
     if (diagnostics && cut) *diagnostics += "; cut hole triangles=" + std::to_string(cut);
     if (diagnostics && (shape_changed || force_refinement))
       *diagnostics += "; height refinement added triangles=" + std::to_string(refined);
+    if (preserve_native_samples) return result;
     auto const liquid = RetailLiquid::mh2o(updated_root);
     (void)RetailLiquid::read(liquid);
     // Liquid LOD is rebuilt from the current MH2O even if it is unchanged.

@@ -385,6 +385,57 @@ namespace
     require(TerrainLodUpdater::update(after,result,after,nullptr,true)==result,
             "Sparse multi-pass terrain refinement is not byte-idempotent");
   }
+  void native_preservation_tests()
+  {
+    HoleCells inherited_holes{};
+    inherited_holes[120 * 128 + 120] = true;
+    auto const before = with_holes(root(false), inherited_holes);
+    auto after = before;
+    auto original = mesh_lod({}, 0, true);
+    constexpr std::size_t center = 129 * 129;
+    constexpr std::size_t untouched = center + 101;
+    auto const height_offset = body_offset(original, "MLVH");
+    // A native LOD sample is allowed to differ from ROOT. Its bytes must
+    // survive a no-edit save and a separate edit elsewhere in the tile.
+    putf(original, height_offset + untouched * 4, 123.5f);
+    require(TerrainLodUpdater::update(before, original, before, nullptr, false, true) == original,
+            "Native no-edit export changed authored samples or topology.");
+    constexpr std::size_t first_mcvt = 92 + 128 + 8;
+    putf(after, first_mcvt + 9 * 4, height(1, 1) + 15.0f);
+    auto const result = TerrainLodUpdater::update(before, original, after, nullptr, false, true);
+    auto const old_chunks = bodies(original), new_chunks = bodies(result);
+    auto const& old_heights = old_chunks.at("MLVH");
+    auto const& new_heights = new_chunks.at("MLVH");
+    require(old_heights.size() == new_heights.size(), "Interior edit changed the native skirt table.");
+    for (std::size_t i = 0; i < old_heights.size() / 4; ++i)
+      require((get(old_heights, i * 4) != get(new_heights, i * 4)) == (i == center),
+              "Native edit changed an unrelated height sample or missed its own sample.");
+    require(old_chunks.at("TEST") == new_chunks.at("TEST"), "Native edit changed an opaque chunk.");
+    auto const& old_nodes = old_chunks.at("MLND");
+    auto const& new_nodes = new_chunks.at("MLND");
+    auto const& old_indices = old_chunks.at("MLVI");
+    auto const& new_indices = new_chunks.at("MLVI");
+    for (std::size_t i = 0; i < 85; ++i)
+    {
+      auto const old_start = get(old_nodes, i * 24) * 2, new_start = get(new_nodes, i * 24) * 2;
+      auto const old_length = get(old_nodes, i * 24 + 4) * 2, new_length = get(new_nodes, i * 24 + 4) * 2;
+      if (i == 0 || i == 1 || i == 5 || i == 21)
+        require(new_length > old_length, "Native edit did not refine the affected corner node.");
+      else
+        require(old_length == new_length && std::equal(old_indices.begin() + old_start,
+                  old_indices.begin() + old_start + old_length, new_indices.begin() + new_start),
+                "Native edit refined an unrelated node.");
+    }
+    check_mesh(result, {});
+    require(TerrainLodUpdater::update(after, result, after, nullptr, false, true) == result,
+            "Reopened native terrain edit is not byte-idempotent.");
+    rejects([&] { (void)TerrainLodUpdater::update(before, original, root(false), nullptr, false, true); });
+    auto wet_lod = original;
+    append(wet_lod, "MLLD", {1, 2, 3, 4});
+    require(TerrainLodUpdater::update(before, wet_lod, before, nullptr, false, true) == wet_lod,
+            "An unchanged native liquid chunk was rebuilt.");
+    rejects([&] { (void)TerrainLodUpdater::update(before, wet_lod, after, nullptr, false, true); });
+  }
   void refinement_tests()
   {
     sparse_refinement_tests();
@@ -831,8 +882,9 @@ int main(int argc, char** argv)
     hole_cut_tests();
     calibration_tests();
     refinement_tests();
+    native_preservation_tests();
     std::cout << "PASS: reference inspection, flat noise, four layouts, skirts, preserved bytes, ambiguity, confidence, malformed input, "
-                 "closed and partial holes, node borders, long edges, active holes and idempotence.\n";
+                 "closed and partial holes, node borders, long edges, active holes, native local refinement and idempotence.\n";
     // Optional read-only comparison: original dir, edited dir, reference LOD dir.
     if (argc == 4)
     {

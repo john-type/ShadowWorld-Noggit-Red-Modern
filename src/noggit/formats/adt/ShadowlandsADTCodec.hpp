@@ -8,6 +8,9 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <set>
+#include <utility>
 #include <string>
 #include <vector>
 #include <map>
@@ -52,6 +55,34 @@ namespace Noggit::Formats::ADT
     [[nodiscard]] ShadowlandsADTRawPart& part(ShadowlandsADTPart part) noexcept;
   };
 
+  enum class ForeverChunkEdit : std::uint16_t
+  {
+    Height = 1, Normals = 2, Color = 4, Holes = 8, Area = 16, Texture = 32,
+    GroundEffectMapping = 64, GroundEffectStencil = 128, Flags = 256,
+    Shadow = 512, Effects = 1024, TextureFlags = 2048
+  };
+
+  using ForeverChunkEdits = std::array<std::uint16_t, 256>;
+
+  using ForeverExportFiles = std::vector<std::pair<std::string, std::vector<std::uint8_t>>>;
+
+  struct ForeverSaveBatch
+  {
+    ForeverExportFiles files;
+  };
+
+  struct ForeverSaveOptions
+  {
+    ForeverChunkEdits chunks{};
+    std::set<std::uint32_t> object_uids;
+    std::map<std::uint32_t, std::uint32_t> object_file_ids;
+    std::map<std::uint32_t, std::array<float, 6>> object_bounds;
+    using HorizonFiles = ForeverExportFiles;
+    std::function<HorizonFiles(std::vector<std::uint8_t> const&,
+                               std::vector<std::uint8_t> const&, bool, bool)> prepare_horizon;
+    ForeverSaveBatch* batch = nullptr;
+  };
+
   class ShadowlandsADTCodec
   {
   public:
@@ -90,6 +121,8 @@ namespace Noggit::Formats::ADT
     static bool saveFromLegacy(ShadowlandsADTBackingStore const& backing,
                                std::vector<std::uint8_t> const& legacy_adt,
                                RetailObjectTransfer::WmoSources const* wmo_sources = nullptr,
-                               derived_save_policy derived = derived_save_policy::rebuild);
+                               derived_save_policy derived = derived_save_policy::rebuild,
+                               ForeverSaveOptions const* forever = nullptr);
+    static void commitForeverSaveBatch(ForeverSaveBatch const& batch);
   };
 }

@@ -190,8 +190,9 @@ void TileRender::draw (OpenGL::Scoped::use_program& mcnk_shader
         gl.texImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGB, 64, 64,
                       n_slices, 0, GL_RGB, GL_UNSIGNED_BYTE, zeroed_slices.data());
 
-        if (Noggit::Application::NoggitApplication::instance()->clientData()->version()
-            == BlizzardArchive::ClientVersion::RETAIL)
+        auto const version = Noggit::Application::NoggitApplication::instance()->clientData()->version();
+        if (version == BlizzardArchive::ClientVersion::RETAIL
+            || version == BlizzardArchive::ClientVersion::FOREVER)
         {
           for (int j = 0; j < 256; ++j)
           {

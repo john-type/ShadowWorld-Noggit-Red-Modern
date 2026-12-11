@@ -25,7 +25,9 @@ namespace RetailObjectTransfer = Noggit::Formats::ADT::RetailObjectTransfer;
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 '@
 $mock = @'
@@ -46,5 +48,5 @@ namespace Noggit::Application {
   };
 }
 '@
-$code = $includes + "`n" + $mock + "`n" + (Slice '    struct ChunkView' '    constexpr std::size_t part_index') + (Slice '    std::vector<ChunkView> parse_chunks' '    std::vector<std::uint8_t> chunk_bytes') + (Slice '    std::vector<std::uint8_t> replace_top_level_chunk' '    void validate_tex0_alpha_layout') + (Slice '    std::string indexed_path' '    void save_parts') + [IO.File]::ReadAllText((Join-Path $root 'tests\obj1-regression-main.inc'))
+$code = $includes + "`n" + $mock + "`n" + (Slice '    struct ChunkView' '    constexpr std::size_t part_index') + (Slice '    std::vector<ChunkView> parse_chunks' '    std::vector<std::uint8_t> chunk_bytes') + (Slice '    std::vector<std::uint8_t> replace_top_level_chunk' '    void validate_tex0_alpha_layout') + (Slice '    std::string indexed_path' '    std::pair<std::vector<std::uint8_t>, std::vector<std::uint8_t>> forever_objects_for_save') + [IO.File]::ReadAllText((Join-Path $root 'tests\obj1-regression-main.inc'))
 [IO.File]::WriteAllText($OutputPath, $code)

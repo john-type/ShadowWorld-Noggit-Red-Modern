@@ -902,7 +902,13 @@ void MapView::setupFileMenu()
      prompt.setDefaultButton(QMessageBox::No);
      bool answer = prompt.exec() == QMessageBox::StandardButton::Yes;
      if (answer)
-         _world->horizon.save_wdl(_world.get(), true);
+     {
+       try { _world->horizon.save_wdl(_world.get(), true); }
+       catch (std::exception const& error)
+       {
+         QMessageBox::warning(this, "WDL generation unavailable", QString::fromUtf8(error.what()));
+       }
+     }
       }
   );
 
@@ -4477,7 +4483,9 @@ void MapView::save(save_mode mode)
         return;
       }
       // Update the WDL only after every requested tile has been saved.
-      if (!retail) _world->horizon.save_wdl(_world.get());
+      if (!retail && Noggit::Application::NoggitApplication::instance()->clientData()->version()
+          != BlizzardArchive::ClientVersion::FOREVER)
+        _world->horizon.save_wdl(_world.get());
 
       for (auto&& dbc : _dirty_dbcs)
       {

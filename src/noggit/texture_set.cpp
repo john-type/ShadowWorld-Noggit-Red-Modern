@@ -1640,7 +1640,9 @@ void TextureSet::markDirty()
 void TextureSet::setEffect(size_t id, int value)
 {
   _layers_info[id].effectID = value;
-  _chunk->registerChunkUpdate(ChunkUpdateFlags::FLAGS);
+  auto const profile = Noggit::Application::NoggitApplication::instance()->clientData()->version();
+  _chunk->registerChunkUpdate(profile == BlizzardArchive::ClientVersion::FOREVER
+    ? ChunkUpdateFlags::GROUND_EFFECT : ChunkUpdateFlags::FLAGS);
 }
 
 std::array<std::uint16_t, 8> TextureSet::lod_texture_map()

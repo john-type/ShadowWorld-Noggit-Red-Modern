@@ -9,6 +9,7 @@
 #include <noggit/texture_set.hpp>
 #include <noggit/World.h>
 
+#include <algorithm>
 #include <cstring>
 
 
@@ -548,6 +549,18 @@ void Noggit::Action::finish()
       auto& pre = _chunk_liquid_pre.at(i);
       post.first = pre.first;
       post.second = *pre.first->liquid_chunk()->getLayers();
+      auto const same_layer = [](liquid_layer& before, liquid_layer& after) {
+        auto const& a = before.getVertices();
+        auto const& b = after.getVertices();
+        return before.liquidID() == after.liquidID()
+          && before.getSubchunks() == after.getSubchunks()
+          && before.has_fatigue() == after.has_fatigue()
+          && std::equal(a.begin(), a.end(), b.begin(), [](auto const& first, auto const& second) {
+               return first.position == second.position && first.uv == second.uv && first.depth == second.depth;
+             });
+      };
+      if (!std::equal(pre.second.begin(), pre.second.end(), post.second.begin(), post.second.end(), same_layer))
+        pre.first->mt->markForeverLiquidEdited();
     }
   }
   if (_flags & ActionFlags::eVERTEX_SELECTION)

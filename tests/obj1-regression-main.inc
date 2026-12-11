@@ -7,9 +7,190 @@ void require(bool condition, char const* message)
   if (!condition) throw std::runtime_error(message);
 }
 
+void forever_placement_regression(std::vector<std::uint8_t> root, std::vector<std::uint8_t> obj0,
+                                 std::vector<std::uint8_t> obj1)
+{
+  constexpr auto mcnk = fourcc('M','C','N','K');
+  constexpr auto mddf = fourcc('M','D','D','F'), modf = fourcc('M','O','D','F');
+  constexpr auto mcrd = fourcc('M','C','R','D'), mcrw = fourcc('M','C','R','W');
+  constexpr auto mldd = fourcc('M','L','D','D'), mldx = fourcc('M','L','D','X');
+  constexpr auto mlmd = fourcc('M','L','M','D'), mlmx = fourcc('M','L','M','X');
+  constexpr auto mlfd = fourcc('M','L','F','D');
+  constexpr std::uint32_t rectangle = 65746653, tree_id = 332903;
+  constexpr std::uint32_t new_id = 74274235, moving_wmo = 454944;
+  constexpr std::uint32_t untouched_wmo = 239598;
+  auto const parse = [&](auto const& bytes, std::uint32_t kind) {
+    auto const chunks = parse_chunks(bytes, "placement test fixture");
+    auto const* chunk = find_chunk(chunks, kind);
+    require(chunk != nullptr, "Missing test fixture chunk");
+    return *chunk;
+  };
+  auto stock = placement_records<ENTRY_MDDF>(obj0, parse(obj0, mddf), "stock MDDF");
+  auto stock_wmos = placement_records<ENTRY_MODF>(obj0, parse(obj0, modf), "stock MODF");
+  auto const tree = std::find_if(stock.begin(), stock.end(), [&](auto const& item) { return item.uniqueID == tree_id; });
+  auto const wmo = std::find_if(stock_wmos.begin(), stock_wmos.end(), [&](auto const& item) { return item.uniqueID == moving_wmo; });
+  require(tree != stock.end() && wmo != stock_wmos.end(), "Exact-build stock object fixtures are missing");
+  auto const old_tree = *tree;
+  auto const old_wmo = *wmo;
+  require(std::any_of(stock.begin(), stock.end(), [&](auto const& entry) {return entry.uniqueID == rectangle && entry.nameID == 1488891;}),
+          "Exact-build collision rectangle fixture is missing");
+  auto const make_candidate = [&](std::vector<std::uint8_t> const& candidate_root, bool add_m2, bool add_wmo) {
+    std::vector<std::uint8_t> legacy;
+    for (auto const& chunk : parse_chunks(candidate_root, "fixture ROOT"))
+    {
+      if (chunk.magic != mcnk) continue;
+      MapChunkHeader h{};
+      std::memcpy(&h, candidate_root.data() + chunk.payload, sizeof(h));
+      auto const grid = h.iy * 16 + h.ix;
+      h.nDoodadRefs = add_m2 && (grid == 88 || grid == 89 || grid == 104 || grid == 105) ? 1 : 0;
+      h.nMapObjRefs = add_wmo && (grid == 41 || grid == 57) ? 1 : 0;
+      auto payload = record_bytes(std::vector{h});
+      std::vector<std::uint32_t> refs;
+      if (h.nDoodadRefs) refs.push_back(0);
+      if (h.nMapObjRefs) refs.push_back(0);
+      auto item = make_chunk(fourcc('M','C','R','F'), record_bytes(refs));
+      payload.insert(payload.end(), item.begin(), item.end());
+      item = make_chunk(mcnk, payload);
+      legacy.insert(legacy.end(), item.begin(), item.end());
+    }
+    return legacy;
+  };
+  auto const refs_for = [&](auto const& bytes, std::uint32_t kind, std::uint32_t uid) {
+    bool const is_m2 = kind == mcrd;
+    auto const records = is_m2 ? parse(bytes, mddf) : parse(bytes, modf);
+    auto const size = is_m2 ? sizeof(ENTRY_MDDF) : sizeof(ENTRY_MODF);
+    std::vector<std::size_t> refs;
+    std::size_t grid = 0;
+    for (auto const& chunk : parse_chunks(bytes, "comparison OBJ0"))
+    {
+      if (chunk.magic != mcnk) continue;
+      auto const members = parse_chunks(bytes, chunk.payload, chunk.payload + chunk.size, "comparison MCNK");
+      if (auto const* entry = find_chunk(members, kind))
+        for (auto row : placement_records<std::uint32_t>(bytes, *entry, "comparison index"))
+        {
+          require(row < records.size / size, "Remapped out-of-range reference");
+          std::uint32_t referenced = 0;
+          std::memcpy(&referenced, bytes.data() + records.payload + size * row + sizeof(referenced), sizeof(referenced));
+          if (referenced == uid) refs.push_back(grid);
+        }
+      ++grid;
+    }
+    return refs;
+  };
+  auto normalized = old_tree;
+  normalized.rot[1] -= 360.f;
+  auto const no_op = merge_forever_obj0(obj0, root, {}, record_bytes(std::vector{normalized}), {}, {tree_id});
+  require(no_op.primary == obj0 && merge_forever_obj1(obj1, no_op, {}) == obj1,
+          "Equivalent rotation or absent stock runtime data changed native bytes");
+
+  auto new_m2 = old_tree;
+  new_m2.nameID = 189601;
+  new_m2.uniqueID = new_id;
+  auto moved = old_wmo;
+  moved.pos[0] += 12.f;
+  auto const candidate = make_candidate(root, true, true);
+  auto edited = merge_forever_obj0(obj0, root, candidate, record_bytes(std::vector{new_m2, normalized}),
+                                   record_bytes(std::vector{moved}), {tree_id, new_id, moving_wmo});
+  require(edited.changed == std::set<std::uint32_t>{new_id, moving_wmo}, "Unchanged stock UID was incorrectly marked edited");
+  auto const saved_tree = std::find_if(edited.doodads.begin(), edited.doodads.end(),
+    [&](auto const& entry) {return entry.uniqueID == tree_id;});
+  require(saved_tree != edited.doodads.end() && std::memcmp(&old_tree, &*saved_tree, sizeof(old_tree)) == 0,
+          "An unrelated addition rewrote an unchanged stock placement");
+  require(edited.doodads.size() == stock.size() + 1
+          && std::equal(stock.begin(), stock.end(), edited.doodads.begin(), [](auto const& before, auto const& after) {
+            return std::memcmp(&before, &after, sizeof(before)) == 0;
+          }), "Adding a placement rewrote or reordered a stock MDDF record");
+  require(refs_for(edited.primary, mcrd, rectangle) == std::vector<std::size_t>{154, 155, 170, 171},
+          "Stock collision rectangle lost native references");
+  require(refs_for(edited.primary, mcrd, tree_id) == refs_for(obj0, mcrd, tree_id),
+          "Unchanged tree lost a native reference");
+  require(refs_for(edited.primary, mcrd, new_id) == std::vector<std::size_t>{88, 89, 104, 105},
+          "Added M2 has incorrect chunk coverage");
+  require(refs_for(edited.primary, mcrw, moving_wmo) == std::vector<std::size_t>{41, 57},
+          "Moved WMO retained old chunk membership");
+  require(refs_for(edited.primary, mcrw, untouched_wmo) == refs_for(obj0, mcrw, untouched_wmo),
+          "Moving a WMO changed another WMO's chunk membership");
+  std::map<std::uint32_t, std::array<float, 6>> const bounds{
+    {new_id, {16823.138f, 46.1099f, 15131.2874f, 16841.309f, 60.0124f, 15152.3203f}},
+    {moving_wmo, {16833.f, 50.f, 15000.f, 16860.f, 120.f, 15057.f}}};
+  auto lod = merge_forever_obj1(obj1, edited, bounds);
+  auto const check_lod_row = [&](auto old_records, auto next_records, auto const& old_bounds,
+                                 auto const& new_bounds, std::uint32_t uid) {
+    auto select = [&](auto const& r, auto const& boxes) {
+      auto const it = std::find_if(r.begin(), r.end(), [&](auto const& entry) {return entry.uniqueID == uid;});
+      require(it != r.end(), "Unchanged LOD UID was removed");
+      return std::pair{record_bytes(std::vector{*it}), record_bytes(std::vector{boxes[it - r.begin()]})};
+    };
+    require(select(old_records, old_bounds) == select(next_records, new_bounds), "Unchanged OBJ1 row or bounds changed");
+  };
+  check_lod_row(placement_records<ENTRY_MDDF>(obj1, parse(obj1, mldd), "stock MLDD"),
+    placement_records<ENTRY_MDDF>(lod, parse(lod, mldd), "saved MLDD"),
+    placement_records<LodExtent>(obj1, parse(obj1, mldx), "stock MLDX"),
+    placement_records<LodExtent>(lod, parse(lod, mldx), "saved MLDX"), rectangle);
+  check_lod_row(placement_records<LodMapObject>(obj1, parse(obj1, mlmd), "stock MLMD"),
+    placement_records<LodMapObject>(lod, parse(lod, mlmd), "saved MLMD"),
+    placement_records<LodExtent>(obj1, parse(obj1, mlmx), "stock MLMX"),
+    placement_records<LodExtent>(lod, parse(lod, mlmx), "saved MLMX"), untouched_wmo);
+  auto const updated_counts = placement_records<std::uint32_t>(lod, parse(lod, mlfd), "saved MLFD");
+  require(updated_counts[8] == 1 && updated_counts[11] == 1, "An edited WMO changed its native LOD group");
+  bool missing_bounds_denied = false;
+  try { (void)merge_forever_obj1(obj1, edited, {}); }
+  catch (std::runtime_error const&) { missing_bounds_denied = true; }
+  require(missing_bounds_denied, "Edited assets were written with guessed OBJ1 bounds");
+  bool unsupported_metadata_denied = false;
+  auto const auxiliary = fourcc('M','L','D','B');
+  auto const with_auxiliary = replace_top_level_chunk(obj1, auxiliary, make_chunk(auxiliary, std::vector<std::uint8_t>(stock.size())));
+  try { (void)merge_forever_obj1(with_auxiliary, edited, bounds); }
+  catch (std::runtime_error const&) { unsupported_metadata_denied = true; }
+  require(unsupported_metadata_denied, "Edited M2s were allowed to orphan parallel OBJ1 metadata");
+  auto const repeated = merge_forever_obj0(edited.primary, root, {}, record_bytes(std::vector{new_m2}),
+                                           record_bytes(std::vector{moved}), {new_id, moving_wmo});
+  require(repeated.primary == edited.primary && merge_forever_obj1(lod, repeated, {}) == lod,
+          "Reopen and repeated placement save changed OBJ0 or OBJ1");
+  auto const earlier_stock_uid = stock.front().uniqueID;
+  require(earlier_stock_uid != rectangle, "First stock M2 must precede the collision rectangle for the index-remap test");
+  auto const source_delete = merge_forever_obj0(edited.primary, root, make_candidate(root, false, false), {}, {},
+                                                {new_id, moving_wmo, earlier_stock_uid});
+  auto empty_destination = make_chunk(mddf, {});
+  auto empty_wmos = make_chunk(modf, {});
+  empty_destination.insert(empty_destination.end(), empty_wmos.begin(), empty_wmos.end());
+  auto const empty_chunk = make_chunk(mcnk, {});
+  for (unsigned i = 0; i < 256; ++i)
+    empty_destination.insert(empty_destination.end(), empty_chunk.begin(), empty_chunk.end());
+  auto const destination_add = merge_forever_obj0(empty_destination, root, candidate, record_bytes(std::vector{new_m2}),
+                                                  record_bytes(std::vector{moved}), {new_id, moving_wmo});
+  require(refs_for(source_delete.primary, mcrd, new_id).empty() && refs_for(source_delete.primary, mcrw, moving_wmo).empty()
+          && refs_for(source_delete.primary, mcrd, earlier_stock_uid).empty()
+          && refs_for(source_delete.primary, mcrd, rectangle) == std::vector<std::size_t>{154, 155, 170, 171}
+          && refs_for(destination_add.primary, mcrd, new_id) == std::vector<std::size_t>{88, 89, 104, 105}
+          && refs_for(destination_add.primary, mcrw, moving_wmo) == std::vector<std::size_t>{41, 57},
+          "Cross-tile placement writers retained a deleted UID or lost destination coverage");
+  require(parse(merge_forever_obj1(lod, source_delete, {}), mlmd).size == sizeof(LodMapObject),
+          "Removing a WMO left an orphaned OBJ1 placement");
+  std::cout << "PASS Forever original tile: no-op, new/moved/deleted placement, collision rectangle refs, stock bytes, bounds, repeat save\n";
+}
+
 int main(int argc, char** argv)
 {
   try {
+    {
+      ENTRY_MODF stock{};
+      stock.nameID = 711234;
+      stock.uniqueID = 44;
+      stock.flags = 0x001c;
+      auto edited = stock;
+      edited.nameID = 0xFFFFFFFFu;
+      edited.flags = 0;
+      edited.scale = 1024;
+      auto const tag = fourcc('M','O','D','F');
+      auto original = make_chunk(tag, record_bytes(std::vector{stock}));
+      auto legacy = make_chunk(tag, record_bytes(std::vector{edited}));
+      std::set<std::uint32_t> const selected{stock.uniqueID};
+      std::map<std::uint32_t, std::uint32_t> const file_ids{{stock.uniqueID, stock.nameID}};
+      auto const actual = modern_placements<ENTRY_MODF>(legacy, tag, fourcc('M','W','I','D'),
+        fourcc('M','W','M','O'), original, &selected, &file_ids);
+      require(actual == record_bytes(std::vector{stock}), "Forever MODF lost native FileDataID, flags or default scale");
+    }
     // Normalizing angles next to +/-180 degrees must not cross the boundary twice.
     for (auto angle : {std::nextafter(180.f, 0.f), std::nextafter(-180.f, -181.f), 180.f, -180.f}) {
       ENTRY_MDDF before{};
@@ -170,6 +351,16 @@ int main(int argc, char** argv)
       std::cout<<"PASS Retail OBJ1 writer: third LOD, sorting, parallel bytes, WMO flags, repeated save, malformed unchanged input\n";
     }
     if (argc == 1) return 0;
+    if (argc == 5 && std::string(argv[1]) == "--forever")
+    {
+      auto read = [](char const* path) {
+        std::ifstream input(path, std::ios::binary);
+        require(input.good(), "Forever fixture could not be opened");
+        return std::vector<std::uint8_t>((std::istreambuf_iterator<char>(input)), {});
+      };
+      forever_placement_regression(read(argv[2]), read(argv[3]), read(argv[4]));
+      return 0;
+    }
     if (argc == 4 && (std::string(argv[1]) == "--preserve" || std::string(argv[1]) == "--check-pair")) {
       bool const check_pair=std::string(argv[1])=="--check-pair";
       auto read = [](char const* path) {

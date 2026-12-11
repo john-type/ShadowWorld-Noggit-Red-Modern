@@ -226,6 +226,7 @@ public:
 
 private:
   uid_fix_status reviewAndFixUIDs(World*, bool projectOnly);
+  bool saveForeverLoadedTiles(World*, derived_save_policy, bool changedOnly);
 	void ensureModernWdtInProject();
 	uint32_t getHighestGUIDFromFile(const std::string& pFilename) const;
 

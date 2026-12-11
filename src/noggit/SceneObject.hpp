@@ -7,6 +7,7 @@
 #include <noggit/Selection.h>
 #include <noggit/ContextObject.hpp>
 #include <array>
+#include <optional>
 
 namespace BlizzardArchive::Listfile
 {
@@ -32,7 +33,7 @@ public:
   SceneObject(SceneObjectTypes type, Noggit::NoggitRenderContext context);
 
   [[nodiscard]]
-  bool isInsideRect(std::array<glm::vec3, 2> const* rect) const;
+  bool isInsideRect(std::array<glm::vec3, 2> const* rect);
 
   [[nodiscard]]
   bool isDuplicateOf(SceneObject const& other);
@@ -70,6 +71,16 @@ public:
   [[nodiscard]]
   virtual std::array<glm::vec3, 2> const& getExtents(); // axis aligned
 
+  // World-space bounds used for native ADT references and cross-tile placement.
+  [[nodiscard]]
+  std::array<glm::vec3, 2> getCoverageExtents();
+
+  [[nodiscard]]
+  std::vector<std::array<glm::vec3, 2>> getOriginalCoverageExtents();
+
+  [[nodiscard]]
+  virtual bool hasValidCoverage();
+
   [[nodiscard]]
   virtual std::array<glm::vec3, 8> getBoundingBox() = 0; // non axis aligned
 
@@ -101,6 +112,8 @@ protected:
   glm::mat4x4 _transform_mat = glm::mat4x4();
   glm::mat4x4 _transform_mat_inverted = glm::mat4x4();
   std::array<glm::vec3, 2> extents; // axis aligned bounding box min and max corners
+  std::optional<std::array<glm::vec3, 2>> _coverage_extents;
+  std::optional<std::array<glm::vec3, 2>> _authored_coverage_extents;
   float bounding_radius;
 
   Noggit::NoggitRenderContext _context;

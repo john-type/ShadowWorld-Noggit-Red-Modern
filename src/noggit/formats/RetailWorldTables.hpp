@@ -46,6 +46,41 @@ namespace Noggit::Formats::RetailWorldTables
     if (count != 1 || result.size != size) throw std::runtime_error("Invalid world table " + tag);
     return result;
   }
+
+  inline std::vector<Chunk> foreverChunks(Bytes const& bytes)
+  {
+    auto list = chunks(bytes);
+    for (auto const& chunk : list)
+      if (!std::all_of(chunk.tag.begin(), chunk.tag.end(), [](unsigned char c) {
+            return c >= 0x20 && c <= 0x7e;
+          }))
+        throw std::runtime_error("Invalid Forever world table chunk at byte " + std::to_string(chunk.header));
+    return list;
+  }
+
+  inline void validateForeverWdt(Bytes const& wdt, std::uint32_t flags,
+                                 std::array<std::uint32_t, 4096> const& tiles)
+  {
+    auto list = foreverChunks(wdt);
+    auto version = required(list, "MVER", 4);
+    auto mphd = required(list, "MPHD", 32);
+    auto main = required(list, "MAIN", 32768);
+    if (read(wdt, version.payload) != 18)
+      throw std::runtime_error("Unsupported Forever WDT version");
+
+    for (auto const* tag : {"MAID", "MAI2"})
+      if (std::any_of(list.begin(), list.end(), [tag](auto const& current) { return current.tag == tag; }))
+        required(list, tag, 131072);
+
+    // Shading is a rendering preference. Map profile settings and tile topology
+    // must match the native source until all its reference tables can be authored.
+    constexpr std::uint32_t profileFlags = 0xdu;
+    if (((read(wdt, mphd.payload) ^ flags) & profileFlags) != 0)
+      throw std::runtime_error("Changing the Forever map profile is unsupported; the WDT was preserved");
+    for (std::size_t i = 0; i < tiles.size(); ++i)
+      if (((read(wdt, main.payload + i * 8) ^ tiles[i]) & 1u) != 0)
+        throw std::runtime_error("Changing Forever tile topology is unsupported; the WDT was preserved");
+  }
   // Older path-addressed split maps have no terrain-LOD asset at all. Only
   // recognize their conservative legacy header; missing modern assets must
   // continue to fail rather than being reported as successfully rebuilt.
@@ -260,5 +295,203 @@ namespace Noggit::Formats::RetailWorldTables
     std::memcpy(bytes.data() + target.heights, outer, 578);
     std::memcpy(bytes.data() + target.heights + 578, inner, 512);
     if (target.holes) std::memcpy(bytes.data() + *target.holes, holes.data(), 32);
+  }
+
+  inline std::map<unsigned, WdlTileOffsets> foreverWdlOffsets(Bytes const& bytes)
+  {
+    auto list = foreverChunks(bytes);
+    auto version = required(list, "MVER", 4);
+    if (read(bytes, version.payload) != 18)
+      throw std::runtime_error("Unsupported Forever WDL version");
+    auto maof = required(list, "MAOF", 16384);
+
+    std::map<std::size_t, WdlTileOffsets> tiles;
+    WdlTileOffsets* active = nullptr;
+    bool hasMaeo = false;
+    for (auto const& chunk : list)
+    {
+      if (chunk.tag == "MARE")
+      {
+        if (chunk.size != 1090 || chunk.header < maof.payload + maof.size)
+          throw std::runtime_error("Invalid Forever WDL MARE");
+        active = &tiles.emplace(chunk.header, WdlTileOffsets{chunk.payload, std::nullopt}).first->second;
+        hasMaeo = false;
+      }
+      else if (chunk.tag == "MAOE")
+      {
+        if (!active || hasMaeo || chunk.size != 32)
+          throw std::runtime_error("Invalid Forever WDL MAOE");
+        hasMaeo = true;
+      }
+      else if (chunk.tag == "MAHO")
+      {
+        // Forever can put MAOE before MAHO in the same tile block.
+        if (!active || active->holes || chunk.size != 32)
+          throw std::runtime_error("Invalid Forever WDL MAHO");
+        active->holes = chunk.payload;
+      }
+    }
+
+    std::map<unsigned, WdlTileOffsets> result;
+    for (unsigned i = 0; i < 4096; ++i)
+    {
+      auto offset = read(bytes, maof.payload + i * 4);
+      if (!offset) continue;
+      auto tile = tiles.extract(offset);
+      if (tile.empty())
+        throw std::runtime_error("Invalid or shared Forever WDL MARE offset");
+      result.emplace(i, tile.mapped());
+    }
+    if (!tiles.empty()) throw std::runtime_error("Unindexed Forever WDL MARE");
+    return result;
+  }
+
+  struct HorizonChunk
+  {
+    // Four corners and then the center on the ROOT's 145-vertex mesh.
+    std::array<float, 5> samples{};
+    float minimum = 0.0f;
+    std::uint64_t holes = 0;
+    bool highResolutionHoles = false;
+  };
+  using HorizonTerrain = std::array<HorizonChunk, 256>;
+
+  inline HorizonTerrain foreverHorizonTerrain(Bytes const& root)
+  {
+    auto list = chunks(root);
+    auto version = required(list, "MVER", 4);
+    if (read(root, version.payload) != 18)
+      throw std::runtime_error("Unsupported Forever ROOT version for WDL");
+    required(list, "MHDR", 64);
+    HorizonTerrain result{};
+    std::set<unsigned> seen;
+    auto height = [&](std::size_t offset) {
+      auto raw = read(root, offset);
+      float value;
+      std::memcpy(&value, &raw, sizeof(value));
+      if (!std::isfinite(value)) throw std::runtime_error("Non-finite Forever ROOT height");
+      return value;
+    };
+    for (auto const& chunk : list)
+    {
+      if (chunk.tag != "MCNK") continue;
+      if (chunk.size < 128) throw std::runtime_error("Truncated Forever ROOT MCNK");
+      auto x = read(root, chunk.payload + 4);
+      auto y = read(root, chunk.payload + 8);
+      if (x >= 16 || y >= 16 || !seen.insert(y * 16 + x).second)
+        throw std::runtime_error("Invalid Forever ROOT MCNK grid");
+      auto mcvt = required(chunks(root, chunk.payload + 128, chunk.payload + chunk.size), "MCVT", 580);
+      auto base = height(chunk.payload + 112);
+      auto& terrain = result[y * 16 + x];
+      terrain.minimum = std::numeric_limits<float>::infinity();
+      for (unsigned i = 0; i < 145; ++i)
+      {
+        auto value = base + height(mcvt.payload + i * 4);
+        if (!std::isfinite(value)) throw std::runtime_error("Forever ROOT height overflow");
+        terrain.minimum = std::min(terrain.minimum, value);
+        switch (i)
+        {
+          case 0: terrain.samples[0] = value; break;
+          case 8: terrain.samples[1] = value; break;
+          case 136: terrain.samples[2] = value; break;
+          case 144: terrain.samples[3] = value; break;
+          case 72: terrain.samples[4] = value; break;
+        }
+      }
+      terrain.highResolutionHoles = (read(root, chunk.payload) & 0x10000u) != 0;
+      terrain.holes = terrain.highResolutionHoles
+        ? std::uint64_t{read(root, chunk.payload + 20)} | std::uint64_t{read(root, chunk.payload + 24)} << 32
+        : read(root, chunk.payload + 60) & 0xffffu;
+    }
+    if (seen.size() != 256) throw std::runtime_error("Incomplete Forever ROOT MCNK grid");
+    return result;
+  }
+
+  inline bool fullyEmpty(HorizonChunk const& chunk)
+  {
+    return chunk.holes == (chunk.highResolutionHoles ? ~std::uint64_t{0} : 0xffffu);
+  }
+
+  inline void updateForeverWdlTile(Bytes& bytes, std::map<unsigned, WdlTileOffsets> const& offsets,
+                                   unsigned tile, HorizonTerrain const& before, HorizonTerrain const& after,
+                                   bool heightChanged, bool holesChanged)
+  {
+    auto found = offsets.find(tile);
+    if (found == offsets.end())
+      throw std::runtime_error("The Forever WDL has no source record for the edited tile");
+    auto const& target = found->second;
+    if (target.heights > bytes.size() || bytes.size() - target.heights < 1090
+        || (target.holes && (*target.holes > bytes.size() || bytes.size() - *target.holes < 32)))
+      throw std::runtime_error("Forever WDL tile offsets exceed the file");
+    WdlHoles holes{};
+    if (holesChanged)
+    {
+      if (target.holes) std::memcpy(holes.data(), bytes.data() + *target.holes, sizeof(holes));
+      for (unsigned y = 0; y < 16; ++y)
+        for (unsigned x = 0; x < 16; ++x)
+        {
+          auto index = y * 16 + x;
+          auto empty = fullyEmpty(after[index]);
+          if (fullyEmpty(before[index]) != empty)
+          {
+            if (empty && !target.holes)
+              throw std::runtime_error("The Forever WDL needs a missing MAHO chunk for the edited tile");
+            auto bit = std::uint16_t(1u << x);
+            if (empty) holes[y] |= bit;
+            else holes[y] &= ~bit;
+          }
+        }
+    }
+    if (heightChanged)
+    {
+      std::array<std::int16_t, 545> heights;
+      std::memcpy(heights.data(), bytes.data() + target.heights, sizeof(heights));
+      auto update = [&](unsigned output, unsigned chunk, unsigned sample) {
+        auto previous = wdlHeight(before[chunk].samples[sample]);
+        auto next = wdlHeight(after[chunk].samples[sample]);
+        if (previous != next) heights[output] = next;
+      };
+      for (unsigned y = 0; y <= 16; ++y)
+        for (unsigned x = 0; x <= 16; ++x)
+          update(y * 17 + x, std::min(y, 15u) * 16 + std::min(x, 15u),
+                 (x == 16 ? 1u : 0u) + (y == 16 ? 2u : 0u));
+      for (unsigned i = 0; i < 256; ++i)
+        update(289 + i, i, 4);
+      std::memcpy(bytes.data() + target.heights, heights.data(), sizeof(heights));
+    }
+    if (holesChanged && target.holes)
+      std::memcpy(bytes.data() + *target.holes, holes.data(), sizeof(holes));
+  }
+
+  inline void lowerForeverOcclusionTile(Bytes& bytes, std::map<unsigned, std::size_t> const& offsets,
+                                       unsigned tile, HorizonTerrain const& before, HorizonTerrain const& after,
+                                       bool heightChanged, bool holesChanged)
+  {
+    auto found = offsets.find(tile);
+    if (found == offsets.end()) return;
+    if (found->second > bytes.size() || bytes.size() - found->second < 578)
+      throw std::runtime_error("Forever occlusion tile exceeds the file");
+    for (unsigned y = 0; y < 16; ++y)
+      for (unsigned x = 0; x < 16; ++x)
+      {
+        auto index = y * 16 + x;
+        auto const& oldChunk = before[index];
+        auto const& newChunk = after[index];
+        bool needsHole = holesChanged && newChunk.holes
+          && (oldChunk.holes != newChunk.holes || oldChunk.highResolutionHoles != newChunk.highResolutionHoles);
+        bool needsLower = heightChanged && newChunk.minimum < oldChunk.minimum;
+        if (!needsHole && !needsLower) continue;
+        auto bound = newChunk.holes ? std::numeric_limits<std::int16_t>::min()
+          : wdlHeight(std::floor(newChunk.minimum));
+        for (unsigned dy = 0; dy <= 1; ++dy)
+          for (unsigned dx = 0; dx <= 1; ++dx)
+          {
+            auto offset = found->second + ((y + dy) * 17 + x + dx) * 2;
+            std::int16_t previous;
+            std::memcpy(&previous, bytes.data() + offset, sizeof(previous));
+            if (bound < previous)
+              std::memcpy(bytes.data() + offset, &bound, sizeof(bound));
+          }
+      }
   }
 }

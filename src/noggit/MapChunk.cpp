@@ -2276,6 +2276,7 @@ void MapChunk::requeueChunkUpdate(unsigned flags)
 void MapChunk::registerChunkUpdate(unsigned flags)
 {
   requeueChunkUpdate(flags);
+  _save_edit_flags |= flags;
 
   // Unlike requeueChunkUpdate(), this entry point represents an actual edit.
   // Make sure "Save changed tiles" includes the owning ADT.

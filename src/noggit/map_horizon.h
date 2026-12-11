@@ -16,6 +16,8 @@
 #include <QtGui/QImage>
 
 #include <memory>
+#include <utility>
+#include <vector>
 
 class MapIndex;
 class MapTile;
@@ -96,6 +98,11 @@ public:
   void update_horizon_tile(MapTile* mTile);
 
   void save_wdl(World* world, bool regenerate = false, std::vector<TileIndex> const* scope = nullptr);
+  using HorizonFiles = std::vector<std::pair<std::string, std::vector<std::uint8_t>>>;
+  HorizonFiles prepareForeverSave(
+    TileIndex const& tile, std::vector<std::uint8_t> const& originalRoot,
+    std::vector<std::uint8_t> const& updatedRoot, bool heightChanged, bool holesChanged,
+    HorizonFiles const* staged = nullptr) const;
 
   bool wmoHasLowRes(WMOInstance* instance);
   // void updateWmoLowRes(WMOInstance* instance);

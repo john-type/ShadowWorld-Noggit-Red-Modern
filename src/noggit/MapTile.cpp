@@ -573,7 +573,37 @@ void MapTile::getVertexInternal(float x, float z, glm::vec3* v)
 
 /// --- Only saving related below this line. --------------------------
 
-bool MapTile::saveTile(World* world, derived_save_policy derived)
+void MapTile::markForeverObjectEdited(std::uint32_t uid)
+{
+  if (Noggit::Application::NoggitApplication::instance()->clientData()->version()
+      != BlizzardArchive::ClientVersion::FOREVER)
+    return;
+  _forever_object_edits.insert(uid);
+  _world->mapIndex.setChanged(this);
+}
+
+void MapTile::markForeverLiquidEdited()
+{
+  if (Noggit::Application::NoggitApplication::instance()->clientData()->version()
+      != BlizzardArchive::ClientVersion::FOREVER)
+    return;
+  _forever_liquid_edited = true;
+  _world->mapIndex.setChanged(this);
+}
+
+void MapTile::completeForeverSave()
+{
+  for (auto& row : mChunks)
+    for (auto& chunk : row)
+    {
+      chunk->commitSavedHoleMask();
+      chunk->clearSaveEditFlags();
+    }
+  _forever_object_edits.clear();
+}
+
+bool MapTile::saveTile(World* world, derived_save_policy derived,
+                       Noggit::Formats::ADT::ForeverSaveBatch* batch)
 {
   // if we want to save a duplicate with mclq in a separate folder
   /*
@@ -588,14 +618,78 @@ bool MapTile::saveTile(World* world, derived_save_policy derived)
   QSettings settings;
   bool use_mclq = settings.value("use_mclq_liquids_export", false).toBool();
 
-  return save(world, use_mclq, derived);
+  return save(world, use_mclq, derived, batch);
 }
 
-bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_policy derived)
+bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_policy derived,
+                   Noggit::Formats::ADT::ForeverSaveBatch* batch)
 {
   Log << "Saving ADT \"" << _file_key.stringRepr() << "\"." << std::endl;
 
   auto* client_data = Noggit::Application::NoggitApplication::instance()->clientData();
+  bool const forever = client_data->version() == BlizzardArchive::ClientVersion::FOREVER;
+  Noggit::Formats::ADT::ForeverSaveOptions forever_save;
+  bool save_textures = !forever;
+  if (forever)
+  {
+    if (!finishedLoading() || loading_failed())
+    {
+      LogError << "[Forever ADT] Cannot save an incompletely loaded tile: " << _file_key.stringRepr() << std::endl;
+      return false;
+    }
+    if (_new_split_tile || _forever_liquid_edited)
+    {
+      LogError << "[Forever ADT] Saving new tile topology or edited liquid data is not supported: "
+               << _file_key.stringRepr() << std::endl;
+      return false;
+    }
+    save_using_mclq_liquids = false;
+    using Edit = Noggit::Formats::ADT::ForeverChunkEdit;
+    bool any_edits = !_forever_object_edits.empty();
+    for (unsigned y = 0; y < 16; ++y)
+    {
+      for (unsigned x = 0; x < 16; ++x)
+      {
+        auto const flags = mChunks[y][x]->saveEditFlags();
+        auto& edits = forever_save.chunks[y * 16 + x];
+        auto mark = [&](Edit edit) { edits |= static_cast<std::uint16_t>(edit); };
+        if (flags & VERTEX) mark(Edit::Height);
+        if (flags & NORMALS) mark(Edit::Normals);
+        if (flags & MCCV) mark(Edit::Color);
+        if (flags & HOLES) mark(Edit::Holes);
+        if (flags & AREA_ID) mark(Edit::Area);
+        if (flags & SHADOW) mark(Edit::Shadow);
+        if (flags & FLAGS)
+        {
+          mark(Edit::Flags);
+          mark(Edit::TextureFlags);
+        }
+        if (flags & ALPHAMAP)
+        {
+          mark(Edit::Texture);
+          mark(Edit::GroundEffectMapping);
+          save_textures = true;
+        }
+        if (flags & GROUND_EFFECT) mark(Edit::Effects);
+        if (flags & DETAILDOODADS_EXCLUSION) mark(Edit::GroundEffectStencil);
+        any_edits = any_edits || edits != 0;
+      }
+    }
+    if (!any_edits)
+    {
+      if (changed)
+        LogError << "[Forever ADT] Tile has no supported export edits: " << _file_key.stringRepr() << std::endl;
+      return !changed;
+    }
+    forever_save.object_uids = _forever_object_edits;
+    forever_save.batch = batch;
+    forever_save.prepare_horizon = [this, world, batch](auto const& original, auto const& updated,
+                                                        bool heights, bool holes)
+    {
+      return world->horizon.prepareForeverSave(index, original, updated, heights, holes,
+                                                batch ? &batch->files : nullptr);
+    };
+  }
   std::optional<Noggit::Formats::ADT::ShadowlandsADTBackingStore> modern_backing;
   if (client_data->version() != BlizzardArchive::ClientVersion::WOTLK)
   {
@@ -613,7 +707,8 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
       // FLAG_ALPHA_COMPRESSED. Writing the legacy 4-bit (2048-byte) layout
       // with that flag cleared is tolerated by Noggit's loader, but retail
       // clients read it as 4096 bytes and can run past the MCAL payload.
-      convert_alphamap(true);
+      if (save_textures)
+        convert_alphamap(true);
     }
     catch (std::exception const& error)
     {
@@ -635,18 +730,36 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
   // get every models on the tile
   for (std::uint32_t const uid : uids)
   {
+    if (forever && !_forever_object_edits.contains(uid))
+      continue;
     auto model = world->get_model(uid);
 
     if (!model)
     {
       // todo: save elsewhere if this happens ? it shouldn't but still
       LogError << "Could not find model with uid=" << uid << " when saving " << _file_key.stringRepr() << std::endl;
+      if (forever)
+        return false;
     }
     else
     {
       if (model.value().index() == eEntry_Object)
       {
         auto which = std::get<selected_object_type>(model.value())->which();
+        if (forever)
+        {
+          auto* object = std::get<selected_object_type>(model.value());
+          if (!object->hasValidCoverage())
+          {
+            LogError << "[Forever ADT] No verified placement bounds for UID " << uid << std::endl;
+            return false;
+          }
+          auto const bounds = object->getCoverageExtents();
+          auto const asset = object->instance_model()->file_key().fileDataID();
+          if (asset) forever_save.object_file_ids.emplace(uid, asset);
+          forever_save.object_bounds.emplace(uid, std::array<float, 6>{
+            bounds[0].x, bounds[0].y, bounds[0].z, bounds[1].x, bounds[1].y, bounds[1].z});
+        }
         if (which == eWMO)
         {
           lObjectInstances.emplace_back(static_cast<WMOInstance*>(std::get<selected_object_type>(model.value())));
@@ -920,13 +1033,10 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
     lMODF_Data[lID].rot[1] = object->dir.y;
     lMODF_Data[lID].rot[2] = object->dir.z;
 
-    lMODF_Data[lID].extents[0][0] = object->getExtents()[0].x;
-    lMODF_Data[lID].extents[0][1] = object->getExtents()[0].y;
-    lMODF_Data[lID].extents[0][2] = object->getExtents()[0].z;
-
-    lMODF_Data[lID].extents[1][0] = object->getExtents()[1].x;
-    lMODF_Data[lID].extents[1][1] = object->getExtents()[1].y;
-    lMODF_Data[lID].extents[1][2] = object->getExtents()[1].z;
+    auto const bounds = forever ? object->getCoverageExtents() : object->getExtents();
+    for (auto bound : {0, 1})
+      for (auto axis : {0, 1, 2})
+        lMODF_Data[lID].extents[bound][axis] = bounds[bound][axis];
 
     lMODF_Data[lID].flags = object->mFlags;
     lMODF_Data[lID].doodadSet = object->doodadset();
@@ -1011,7 +1121,10 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
         for (auto const* object : lObjectInstances)
           if (object->retail_source()) wmo_sources.emplace(object->uid, *object->retail_source());
       bool const lod_updated = Noggit::Formats::ADT::ShadowlandsADTCodec::saveFromLegacy(*modern_backing, serialized,
-        client_data->version() == BlizzardArchive::ClientVersion::RETAIL ? &wmo_sources : nullptr, derived);
+        client_data->version() == BlizzardArchive::ClientVersion::RETAIL ? &wmo_sources : nullptr,
+        derived, forever ? &forever_save : nullptr);
+      if (forever && !batch)
+        completeForeverSave();
       if (client_data->version() == BlizzardArchive::ClientVersion::RETAIL)
       {
         // Advance only after the complete split ADT was saved successfully;

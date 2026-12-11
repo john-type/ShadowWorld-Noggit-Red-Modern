@@ -8,6 +8,7 @@
 #include <noggit/rendering/Primitives.hpp>
 #include <noggit/TextureManager.h>
 #include <noggit/WMOInstance.h>
+#include <noggit/formats/adt/ObjectCoverage.hpp>
 
 #include <ClientFile.hpp>
 #include <glm/glm.hpp>
@@ -54,6 +55,7 @@ ModelInstance::ModelInstance(ModelInstance&& other) noexcept
   scale = other.scale;
   extents[0] = other.extents[0];
   extents[1] = other.extents[1];
+  _coverage_extents = std::move(other._coverage_extents);
   _transform_mat_inverted = other._transform_mat_inverted;
   _context = other._context;
   uid = other.uid;
@@ -71,6 +73,7 @@ ModelInstance& ModelInstance::operator= (ModelInstance&& other) noexcept
   std::swap(size_cat, other.size_cat);
   std::swap(_need_recalc_extents, other._need_recalc_extents);
   std::swap(extents, other.extents);
+  std::swap(_coverage_extents, other._coverage_extents);
   std::swap(_transform_mat_inverted, other._transform_mat_inverted);
   std::swap(_context, other._context);
   return *this;
@@ -292,6 +295,7 @@ void ModelInstance::recalcExtents()
     return;
   }
 
+  _coverage_extents.reset();
   if (model->loading_failed())
   {
     extents[0] = extents[1] = pos;
@@ -326,6 +330,14 @@ void ModelInstance::recalcExtents()
 
   extents[0] = bounding_of_rotated_points.min;
   extents[1] = bounding_of_rotated_points.max;
+
+  if (model->placement_collision_bounds)
+  {
+    namespace Coverage = Noggit::Formats::ADT::ObjectCoverage;
+    _coverage_extents = Coverage::transform(*model->placement_collision_bounds, _transform_mat, true);
+    if (!degenerate_box && Coverage::valid(extents))
+      Coverage::include(*_coverage_extents, extents);
+  }
 
   _need_recalc_extents = false;
 
@@ -363,6 +375,11 @@ void ModelInstance::ensureExtents()
 bool ModelInstance::finishedLoading()
 {
   return model->finishedLoading();
+}
+
+bool ModelInstance::hasValidCoverage()
+{
+  return SceneObject::hasValidCoverage() && model->placement_collision_valid;
 }
 
 std::array<glm::vec3, 2> const& ModelInstance::getExtents()

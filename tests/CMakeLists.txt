@@ -5,6 +5,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
 
 set(NOGGIT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../src")
+set(NOGGIT_FOREVER_FIXTURE_DIR "" CACHE PATH "Directory containing the original Forever 71037 azeroth_31_28 split tile")
 function(noggit_test name)
   cmake_parse_arguments(TEST "" "" "ARGS" ${ARGN})
   add_executable(${name} ${TEST_UNPARSED_ARGUMENTS})
@@ -16,7 +17,7 @@ foreach(name IN ITEMS
     load_failures uid_repair retail_liquid_lod retail_asset_loading blp_bgra
     retail_skin wmo_group_ids map_preview_quality retail_m2_animation
     retail_world_tables retail_map_texture retail_root_layout
-    retail_object_tables retail_object_transfer terrain_holes)
+    retail_object_tables retail_object_transfer terrain_holes forever_object_coverage forever_terrain_layout)
   noggit_test(${name} ${name}.cpp)
 endforeach()
 target_include_directories(retail_asset_loading PRIVATE "${NOGGIT_SOURCE}/external/blizzard-archive-library/include")
@@ -28,6 +29,26 @@ find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME compare_azeroth_31_28
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/test_compare_azeroth_31_28.py")
+  set(forever_save_source "${CMAKE_CURRENT_BINARY_DIR}/forever-save-regression.cpp")
+  set(forever_save_generator "${CMAKE_CURRENT_LIST_DIR}/../tools/prepare-forever-save-regression.py")
+  add_custom_command(OUTPUT "${forever_save_source}"
+    COMMAND "${Python3_EXECUTABLE}" -B "${forever_save_generator}" --output "${forever_save_source}"
+    DEPENDS "${forever_save_generator}" "${CMAKE_CURRENT_LIST_DIR}/forever-save-regression.inc"
+      "${NOGGIT_SOURCE}/noggit/formats/adt/ShadowlandsADTCodec.cpp"
+    VERBATIM)
+  noggit_test(forever_native_save "${forever_save_source}"
+    "${NOGGIT_SOURCE}/noggit/formats/adt/TerrainLodUpdater.cpp")
+  if(NOGGIT_FOREVER_FIXTURE_DIR)
+    add_test(NAME forever_native_save_71037 COMMAND forever_native_save "${NOGGIT_FOREVER_FIXTURE_DIR}")
+  endif()
+  set(save_modes_source "${CMAKE_CURRENT_BINARY_DIR}/forever-save-modes-regression.cpp")
+  set(save_modes_tool "${CMAKE_CURRENT_LIST_DIR}/../tools/prepare-forever-save-modes-regression.py")
+  add_custom_command(OUTPUT "${save_modes_source}"
+    COMMAND "${Python3_EXECUTABLE}" -B "${save_modes_tool}" --output "${save_modes_source}"
+    DEPENDS "${save_modes_tool}" "${NOGGIT_SOURCE}/noggit/map_index.cpp"
+      "${CMAKE_CURRENT_LIST_DIR}/forever-save-modes-regression.inc"
+    VERBATIM)
+  noggit_test(forever_save_modes "${save_modes_source}")
 endif()
 
 find_package(Qt5 QUIET COMPONENTS Core Widgets)
@@ -126,4 +147,22 @@ if(WIN32)
       "${CMAKE_CURRENT_LIST_DIR}/obj1-regression-main.inc"
     VERBATIM)
   noggit_test(retail_obj1_writer "${output}")
+endif()
+
+if(NOGGIT_FOREVER_FIXTURE_DIR)
+  set(forever_wdl_fixtures
+    "${NOGGIT_FOREVER_FIXTURE_DIR}/azeroth.wdt"
+    "${NOGGIT_FOREVER_FIXTURE_DIR}/azeroth.wdl"
+    "${NOGGIT_FOREVER_FIXTURE_DIR}/azeroth_31_28.adt")
+  if(EXISTS "${NOGGIT_FOREVER_FIXTURE_DIR}/azeroth_occ.wdt")
+    list(APPEND forever_wdl_fixtures - "${NOGGIT_FOREVER_FIXTURE_DIR}/azeroth_occ.wdt")
+  endif()
+  add_test(NAME forever_world_tables_exact COMMAND retail_world_tables ${forever_wdl_fixtures})
+  add_test(NAME forever_terrain_layout_exact COMMAND forever_terrain_layout "${NOGGIT_FOREVER_FIXTURE_DIR}")
+  if(TARGET retail_obj1_writer)
+    add_test(NAME forever_object_writer_exact COMMAND retail_obj1_writer --forever
+      "${NOGGIT_FOREVER_FIXTURE_DIR}/azeroth_31_28.adt"
+      "${NOGGIT_FOREVER_FIXTURE_DIR}/azeroth_31_28_obj0.adt"
+      "${NOGGIT_FOREVER_FIXTURE_DIR}/azeroth_31_28_obj1.adt")
+  endif()
 endif()

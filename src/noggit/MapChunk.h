@@ -123,6 +123,7 @@ public:
 private:
 
   unsigned _chunk_update_flags;
+  unsigned _save_edit_flags = 0;
 
   // Latest loaded/saved 8x8 mask, separate from the editor's coarse holes.
   std::uint64_t _high_res_holes = 0;
@@ -260,6 +261,8 @@ public:
   void initMCCV();
 
   void registerChunkUpdate(unsigned flags);
+  unsigned saveEditFlags() const { return _save_edit_flags; }
+  void clearSaveEditFlags() { _save_edit_flags = 0; }
   void endChunkUpdates();
   unsigned getUpdateFlags() const;
 };

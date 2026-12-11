@@ -330,6 +330,10 @@ public:
   void updateTilesWMO(WMOInstance* wmo, model_update type);
   void updateTilesModel(ModelInstance* m2, model_update type);
   void wait_for_all_tile_updates();
+  bool usesNativeObjectCoverage() const;
+  bool loadOriginalObjectCoverage(std::uint32_t uid, std::span<std::array<glm::vec3, 2> const> bounds);
+  void detachObjectFromLoadedTiles(SceneObject* object);
+  std::string nativeObjectCoverageError();
 
   void deleteModelInstance(int uid, bool action);
   void deleteWMOInstance(int uid, bool action);

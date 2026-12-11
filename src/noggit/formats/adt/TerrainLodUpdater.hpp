@@ -55,13 +55,20 @@ namespace Noggit::Formats::ADT
       std::vector<std::uint8_t> const& reference_lod,
       std::vector<std::uint8_t> const& current_lod);
 
+    // Relative tile coordinates whose liquid apron can sample changed ROOT
+    // vertices. Includes diagonal neighbors when an edit reaches a corner.
+    [[nodiscard]] static std::vector<std::array<int, 2>> changedApronNeighbors(
+      std::vector<std::uint8_t> const& reference_root,
+      std::vector<std::uint8_t> const& updated_root);
+
     // Throws std::runtime_error for invalid data, uncertain orientation, or
     // unsupported mesh boundaries or legacy/PBR liquid representations.
     // diagnostics receives all four orientation scores, including on rejection.
     // Explicit repair may also refine already height-updated, coarse meshes;
     // ordinary saves preserve unchanged authored topology. Native preservation
-    // patches edited samples and refines their height deltas only. Changed
-    // holes and terrain edits requiring a native liquid rebuild are rejected.
+    // patches edited samples and refines their height deltas only. Dry edits
+    // on a verified native liquid tile preserve its water data. Edits that
+    // affect native liquid coverage, or change holes, require a new writer.
     [[nodiscard]] static std::vector<std::uint8_t> update(
       std::vector<std::uint8_t> const& reference_root,
       std::vector<std::uint8_t> const& original_lod,

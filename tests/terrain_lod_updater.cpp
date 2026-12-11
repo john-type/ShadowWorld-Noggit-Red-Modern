@@ -1,5 +1,6 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
+#include <noggit/formats/adt/ForeverLiquidFootprint.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -9,7 +10,9 @@
 #include <iterator>
 #include <array>
 #include <map>
+#include <optional>
 #include <stdexcept>
+#include <string_view>
 
 using Bytes = std::vector<std::uint8_t>;
 using Noggit::Formats::ADT::TerrainLodUpdater;
@@ -436,6 +439,301 @@ namespace
             "An unchanged native liquid chunk was rebuilt.");
     rejects([&] { (void)TerrainLodUpdater::update(before, wet_lod, after, nullptr, false, true); });
   }
+
+  struct FixtureChunk
+  {
+    std::string tag;
+    std::size_t body;
+    std::size_t size;
+  };
+
+  std::vector<FixtureChunk> fixtureChunks(Bytes const& bytes, std::size_t cursor, std::size_t end)
+  {
+    require(cursor <= end && end <= bytes.size(), "Invalid fixture chunk range.");
+    std::vector<FixtureChunk> chunks;
+    while (cursor < end)
+    {
+      require(end - cursor >= 8, "Truncated fixture chunk header.");
+      auto const size = get(bytes, cursor + 4);
+      require(size <= end - cursor - 8, "Truncated fixture chunk body.");
+      chunks.push_back({std::string{char(bytes[cursor + 3]), char(bytes[cursor + 2]),
+                                    char(bytes[cursor + 1]), char(bytes[cursor])}, cursor + 8, size});
+      cursor += 8 + size;
+    }
+    return chunks;
+  }
+
+  float fixtureFloat(Bytes const& bytes, std::size_t offset)
+  {
+    auto const bits = get(bytes, offset);
+    float result;
+    std::memcpy(&result, &bits, 4);
+    require(std::isfinite(result), "Non-finite fixture height.");
+    return result;
+  }
+
+  struct FixtureHeight
+  {
+    std::size_t offset;
+    float base;
+  };
+
+  FixtureHeight fixtureCellCenter(Bytes const& root_bytes, unsigned x, unsigned y)
+  {
+    require(x < 128 && y < 128, "Fixture cell is outside the tile.");
+    for (auto const& chunk : fixtureChunks(root_bytes, 0, root_bytes.size()))
+    {
+      if (chunk.tag != "MCNK") continue;
+      require(chunk.size >= 128, "Incomplete fixture MCNK header.");
+      if (get(root_bytes, chunk.body + 4) != x / 8 || get(root_bytes, chunk.body + 8) != y / 8)
+        continue;
+      for (auto const& terrain : fixtureChunks(root_bytes, chunk.body + 128, chunk.body + chunk.size))
+      {
+        if (terrain.tag != "MCVT") continue;
+        require(terrain.size == 145 * 4, "Invalid fixture MCVT size.");
+        return {terrain.body + 4 * (17 * (y % 8) + 9 + (x % 8)), fixtureFloat(root_bytes, chunk.body + 112)};
+      }
+    }
+    throw std::runtime_error("Missing fixture MCVT.");
+  }
+
+  Bytes adjustFixtureCenter(Bytes before, unsigned x, unsigned y, float delta)
+  {
+    auto const sample = fixtureCellCenter(before, x, y);
+    putf(before, sample.offset, fixtureFloat(before, sample.offset) + delta);
+    return before;
+  }
+
+  void native_liquid_apron_tests()
+  {
+    using Noggit::Formats::ADT::ForeverLiquid::hasApronRisk;
+    auto const original = root(false);
+    using Neighbors = std::vector<std::array<int, 2>>;
+    require(TerrainLodUpdater::changedApronNeighbors(original, original).empty(),
+            "No terrain edit should require a neighbor's liquid LOD.");
+    require(TerrainLodUpdater::changedApronNeighbors(original, adjustFixtureCenter(original, 2, 67, 1.f)).empty(),
+            "An interior terrain edit should not require a neighboring apron.");
+    require(TerrainLodUpdater::changedApronNeighbors(original, adjustFixtureCenter(original, 1, 67, 1.f))
+              == Neighbors{{-1, 0}}, "A dry-side seam edit missed its wet neighbor.");
+    require(TerrainLodUpdater::changedApronNeighbors(original, adjustFixtureCenter(original, 127, 126, 1.f))
+              == Neighbors{{0, 1}, {1, 0}, {1, 1}}, "A corner edit missed a diagonal or side neighbor.");
+
+    Bytes dry_lod, version(4);
+    put(version, 0, 18);
+    append(dry_lod, "MVER", version);
+    auto const terrain = mesh_lod({}, 0, true);
+    dry_lod.insert(dry_lod.end(), terrain.begin(), terrain.end());
+    auto const header = body_offset(dry_lod, "MLHD");
+    putf(dry_lod, header + 20, 1.f);
+    putf(dry_lod, header + 24, -1.f);
+    require(!hasApronRisk(dry_lod), "A verified dry neighbor blocked a border edit.");
+    auto wet_lod = dry_lod;
+    append(wet_lod, "MASD", {1, 2, 3});
+    require(hasApronRisk(wet_lod), "Neighbor liquid markers were ignored when the header had empty bounds.");
+    putf(dry_lod, header + 20, 0.f);
+    putf(dry_lod, header + 24, 0.f);
+    require(hasApronRisk(dry_lod), "Neighbor liquid bounds without supported chunks were treated as dry.");
+    rejects([] { (void)hasApronRisk({}); });
+  }
+
+  Bytes nonTerrainLod(Bytes const& lod_bytes)
+  {
+    Bytes unchanged;
+    for (auto const& chunk : fixtureChunks(lod_bytes, 0, lod_bytes.size()))
+    {
+      if (chunk.tag == "MLVH" || chunk.tag == "MLSI" || chunk.tag == "MLND"
+          || chunk.tag == "MLVI" || chunk.tag == "MLLL")
+        continue;
+      auto const first = unchanged.size();
+      unchanged.insert(unchanged.end(), lod_bytes.begin() + chunk.body - 8,
+                       lod_bytes.begin() + chunk.body + chunk.size);
+      // Only MLHD's terrain bounds are expected to change. In particular,
+      // leave its liquid bounds and repeated MLL* chunks in the comparison.
+      if (chunk.tag == "MLHD")
+      {
+        require(chunk.size == 28, "Fixture MLHD layout differs.");
+        std::fill_n(unchanged.begin() + first + 12, 8, 0);
+      }
+    }
+    return unchanged;
+  }
+
+  void checkOneLodSample(Bytes const& before, Bytes const& changed, TerrainLodLayout layout,
+                        unsigned x, unsigned y)
+  {
+    constexpr std::size_t corner_count = 129 * 129;
+    constexpr std::size_t grid_count = corner_count + 128 * 128;
+    auto const transform = static_cast<unsigned>(layout);
+    if (transform & 1) { x = 127 - x; y = 127 - y; }
+    auto const index = corner_count + ((transform & 2) ? x * 128 + y : y * 128 + x);
+    auto const first = body_offset(before, "MLVH");
+    auto const second = body_offset(changed, "MLVH");
+    require(get(before, first - 4) >= grid_count * 4 && get(changed, second - 4) >= grid_count * 4,
+            "Wet fixture LOD grid is truncated.");
+    for (std::size_t i = 0; i < grid_count; ++i)
+      require((get(before, first + i * 4) != get(changed, second + i * 4)) == (i == index),
+              "Dry edit missed its LOD sample or changed another grid sample.");
+  }
+
+  void checkWetFixtureDryEdit(Bytes const& root_bytes, Bytes const& original, unsigned x, unsigned y)
+  {
+    auto const inspection = TerrainLodUpdater::inspectReference(root_bytes, original);
+    require(inspection.usable && inspection.unique_layout.has_value(), "Wet fixture orientation is uncertain.");
+    auto const edited = adjustFixtureCenter(root_bytes, x, y, 1.f);
+    auto const updated = TerrainLodUpdater::update(root_bytes, original, edited, nullptr, false, true);
+    checkOneLodSample(original, updated, *inspection.unique_layout, x, y);
+    require(nonTerrainLod(updated) == nonTerrainLod(original),
+            "Dry terrain changed native liquid, unknown chunks, or unrelated MLHD bytes.");
+    check_bounds(updated);
+    require(TerrainLodUpdater::update(edited, updated, edited, nullptr, false, true) == updated,
+            "Reopened wet fixture changed on a no-edit save.");
+
+    auto const second_edit = adjustFixtureCenter(edited, x + 1, y, 1.f);
+    auto const second_save = TerrainLodUpdater::update(edited, updated, second_edit, nullptr, false, true);
+    checkOneLodSample(updated, second_save, *inspection.unique_layout, x + 1, y);
+    require(nonTerrainLod(second_save) == nonTerrainLod(original),
+            "A second dry edit changed asset bytes that the first edit preserved.");
+  }
+
+  // This fixture contains only object-6017 water, with one 8x8 instance per
+  // occupied MCNK. Inspect the actual authored bits independently of the
+  // exporter's liquid footprint calculations.
+  std::optional<float> fixtureWaterHeight(Bytes const& root_bytes, unsigned x, unsigned y)
+  {
+    auto const mh2o = body_offset(root_bytes, "MH2O");
+    auto const entry = mh2o + ((y / 8) * 16 + (x / 8)) * 12;
+    auto const layers = get(root_bytes, entry + 4);
+    if (!layers) return std::nullopt;
+    require(layers == 1, "Unexpected overlapping wet fixture layers.");
+    auto const instance = mh2o + get(root_bytes, entry);
+    require(get(root_bytes, instance) == (6017u << 16 | 1240u), "Wet fixture liquid identity differs.");
+    auto const mask = get(root_bytes, instance + 16);
+    auto const bit = (y % 8) * 8 + (x % 8);
+    if (mask && !(root_bytes.at(mh2o + mask + bit / 8) & (1u << (bit % 8))))
+      return std::nullopt;
+    return fixtureFloat(root_bytes, instance + 4);
+  }
+
+  float fixtureTerrainHeight(Bytes const& root_bytes, unsigned x, unsigned y)
+  {
+    auto const sample = fixtureCellCenter(root_bytes, x, y);
+    return sample.base + fixtureFloat(root_bytes, sample.offset);
+  }
+
+  void checkWetFixtureRefusal(Bytes const& native_root, Bytes const& native_lod,
+                              unsigned x, unsigned y, float delta,
+                              std::string_view reason = "Terrain edit intersects native liquid coverage or its shoreline buffer")
+  {
+    auto const edited = adjustFixtureCenter(native_root, x, y, delta);
+    try
+    {
+      (void)TerrainLodUpdater::update(native_root, native_lod, edited, nullptr, false, true);
+    }
+    catch (std::runtime_error const& failure)
+    {
+      auto const message = std::string_view{failure.what()};
+      if (!message.starts_with(reason))
+        throw std::runtime_error("Wrong wet edit diagnostic: " + std::string(message));
+      return;
+    }
+    throw std::runtime_error("Terrain change requiring native liquid regeneration was accepted.");
+  }
+
+  void synthetic_wet_terrain_test()
+  {
+    constexpr unsigned wet_x = 96, wet_y = 96;
+    constexpr unsigned layer_header = 256 * 12;
+    constexpr std::size_t wet_cell = wet_y * 128 + wet_x;
+    constexpr float water_surface = 45000.f;
+    auto wet_root = root(false);
+    Bytes mh2o(layer_header + 24);
+    auto const chunk_header = ((wet_y / 8) * 16 + wet_x / 8) * 12;
+    put(mh2o, chunk_header, layer_header);
+    put(mh2o, chunk_header + 4, 1);
+    put(mh2o, layer_header, 2); // LiquidType 2, explicit height/depth vertex format 0.
+    putf(mh2o, layer_header + 4, water_surface);
+    putf(mh2o, layer_header + 8, water_surface);
+    mh2o[layer_header + 14] = mh2o[layer_header + 15] = 1;
+    append(wet_root, "MH2O", mh2o);
+
+    auto make_run = [](std::size_t size, std::size_t active, std::uint8_t nonzero)
+    {
+      auto fill = [](std::size_t count)
+      {
+        return Bytes{static_cast<std::uint8_t>(0x80 | (count >> 8)), static_cast<std::uint8_t>(count), 0};
+      };
+      auto result = fill(active);
+      result.insert(result.end(), {0, 1, nonzero});
+      auto const trailing = fill(size - active - 1);
+      result.insert(result.end(), trailing.begin(), trailing.end());
+      return result;
+    };
+    auto const depth = make_run(128 * 128, wet_cell, 80);
+    auto const mask = make_run(128 * 128 / 8, wet_cell / 8, 1u << (wet_cell % 8));
+    Bytes mlld(12);
+    put(mlld, 0, 7);
+    put(mlld, 4, static_cast<std::uint32_t>(depth.size() | (mask.size() << 16)));
+    mlld.insert(mlld.end(), depth.begin(), depth.end());
+    mlld.insert(mlld.end(), mask.begin(), mask.end());
+    mlld.resize((mlld.size() + 3) & ~std::size_t{3});
+    auto wet_mesh = [&](int step)
+    {
+      auto result = mesh_lod({}, 0, true, step);
+      auto const header = body_offset(result, "MLHD");
+      putf(result, header + 20, water_surface);
+      putf(result, header + 24, water_surface);
+      append(result, "MLLD", mlld);
+      return result;
+    };
+
+    auto const wet_lod = wet_mesh(4);
+    checkWetFixtureDryEdit(wet_root, wet_lod, 9, 9);
+    checkWetFixtureRefusal(wet_root, wet_lod, wet_x, wet_y, 1.f);
+    // A dry near-field cell can still refine a far-LOD triangle spanning
+    // water. The large edit forces refinement of its coarse 32x32 cell.
+    checkWetFixtureRefusal(wet_root, wet_mesh(32), 110, 110, 4096.f,
+                           "Terrain LOD changes would reach native liquid coverage or its shoreline buffer.");
+  }
+
+  void native_wet_fixture(std::filesystem::path const& directory)
+  {
+    // Forever 1.60.1.71037 Azeroth 31,27: ROOT FDID 777722, LOD FDID 1286929.
+    auto const native_root = read(directory / "azeroth_31_27.adt");
+    auto const native_lod = read(directory / "azeroth_31_27_lod.adt");
+    require(native_root.size() == 471354 && native_lod.size() == 389272,
+            "Wet fixture sizes differ from stock Forever 1.60.1.71037.");
+    require(get(native_root, body_offset(native_root, "MH2O") - 4) == 16582
+         && get(native_lod, body_offset(native_lod, "MLLD") - 4) == 2524,
+            "Wet fixture is missing its native liquid depth data.");
+    static_cast<void>(body_offset(native_lod, "MALP"));
+    static_cast<void>(body_offset(native_lod, "MASD"));
+    require(Noggit::Formats::ADT::ForeverLiquid::hasApronRisk(native_lod),
+            "The authentic 31,27 lake LOD must guard edits along a neighboring tile's shared border.");
+    require(TerrainLodUpdater::update(native_root, native_lod, native_root, nullptr, false, true) == native_lod,
+            "No-edit wet-tile save changed native LOD bytes.");
+    require(!fixtureWaterHeight(native_root, 28, 67) && !fixtureWaterHeight(native_root, 29, 67),
+            "The dry fixture cells contain authored water.");
+    checkWetFixtureDryEdit(native_root, native_lod, 28, 67);
+
+    auto const shore = fixtureWaterHeight(native_root, 109, 26);
+    auto const underwater = fixtureWaterHeight(native_root, 117, 44);
+    auto const shore_height = fixtureTerrainHeight(native_root, 109, 26);
+    auto const underwater_height = fixtureTerrainHeight(native_root, 117, 44);
+    require(shore && underwater && !fixtureWaterHeight(native_root, 108, 26)
+         && shore_height < *shore && shore_height + 2.f > *shore
+         && underwater_height + 1.f < *underwater,
+            "Fixture edits no longer represent an exposed shoreline and submerged terrain.");
+    checkWetFixtureRefusal(native_root, native_lod, 109, 26, 2.f); // Raises the shoreline through its liquid surface.
+    checkWetFixtureRefusal(native_root, native_lod, 117, 44, 1.f); // Raises the bed without exposing the surface.
+    checkWetFixtureRefusal(native_root, native_lod, 108, 26, 1.f); // Dry mask bit, immediately beside authored water.
+    checkWetFixtureRefusal(native_root, native_lod, 1, 67, 1.f, "Terrain edit reaches the shared border of a native liquid tile");
+
+    auto incomplete_coverage = native_lod;
+    auto const malp = body_offset(incomplete_coverage, "MALP");
+    incomplete_coverage.at(malp + 2) = incomplete_coverage.at(malp) + 1;
+    checkWetFixtureRefusal(native_root, incomplete_coverage, 28, 67, 1.f,
+                           "Forever MALP does not cover its active MH2O liquid");
+  }
   void refinement_tests()
   {
     sparse_refinement_tests();
@@ -811,6 +1109,12 @@ int main(int argc, char** argv)
 {
   try
   {
+    if (argc == 3 && std::string_view{argv[1]} == "--forever-wet")
+    {
+      native_wet_fixture(argv[2]);
+      std::cout << "PASS: stock Forever 71037 Azeroth 31,27 wet-tile terrain preservation.\n";
+      return 0;
+    }
     reference_tests();
     for (int layout = 0; layout < 4; ++layout)
     {
@@ -883,6 +1187,8 @@ int main(int argc, char** argv)
     calibration_tests();
     refinement_tests();
     native_preservation_tests();
+    native_liquid_apron_tests();
+    synthetic_wet_terrain_test();
     std::cout << "PASS: reference inspection, flat noise, four layouts, skirts, preserved bytes, ambiguity, confidence, malformed input, "
                  "closed and partial holes, node borders, long edges, active holes, native local refinement and idempotence.\n";
     // Optional read-only comparison: original dir, edited dir, reference LOD dir.

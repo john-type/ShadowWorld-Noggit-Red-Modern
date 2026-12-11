@@ -35,10 +35,11 @@ namespace
     return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
   }
 
-  ShadowlandsADTBackingStore nativeFixture(std::filesystem::path const& fixture)
+  ShadowlandsADTBackingStore nativeFixture(std::filesystem::path const& fixture,
+                                           std::string const& root_name = "azeroth_31_28.adt")
   {
     ShadowlandsADTBackingStore backing;
-    backing.source = ShadowlandsADTCodec::makeSource("azeroth_31_28.adt");
+    backing.source = ShadowlandsADTCodec::makeSource(root_name);
     if (!fixture.empty())
     {
       for (std::size_t i = 0; i < backing.parts.size(); ++i)
@@ -87,7 +88,8 @@ namespace
   }
 
   Bytes canonicalEdit(ShadowlandsADTBackingStore const& backing, std::size_t selected,
-                      bool alpha_change, bool effect_change, bool height_change)
+                      bool alpha_change, bool effect_change, bool height_change,
+                      std::size_t height_sample = 0, float height_delta = 1.f)
   {
     auto const& native_root = backing.part(ShadowlandsADTPart::Root).bytes;
     auto const& native_tex = backing.part(ShadowlandsADTPart::Tex0).bytes;
@@ -124,9 +126,11 @@ namespace
         check(mcv && mcv->body.size() == 580, "Missing fixture heights");
         Bytes heights(mcv->body.begin(), mcv->body.end());
         float sample;
-        std::memcpy(&sample, heights.data(), sizeof(sample));
-        sample += 1.0f;
-        std::memcpy(heights.data(), &sample, sizeof(sample));
+        check(height_sample < 145, "Fixture height sample is out of range");
+        auto* const vertex = heights.data() + height_sample * sizeof(float);
+        std::memcpy(&sample, vertex, sizeof(sample));
+        sample += height_delta;
+        std::memcpy(vertex, &sample, sizeof(sample));
         Terrain::appendPart(cell, Terrain::tag("MCVT"), heights);
       }
       if (i == selected && (alpha_change || effect_change))
@@ -313,13 +317,116 @@ namespace
           "Height edit did not stage exactly the horizon, ROOT and terrain LOD");
     checkChangedOnly(backing.part(root_part).bytes, published[1].second, height_cell);
   }
+
+  Bytes nonTerrainLod(Bytes const& bytes)
+  {
+    Bytes result;
+    for (auto const& part : Terrain::parse(bytes))
+    {
+      if (part.kind == Terrain::tag("MLVH") || part.kind == Terrain::tag("MLSI")
+          || part.kind == Terrain::tag("MLND") || part.kind == Terrain::tag("MLVI")
+          || part.kind == Terrain::tag("MLLL"))
+        continue;
+      auto const first = result.size();
+      Terrain::append(result, part.wire);
+      if (part.kind == Terrain::tag("MLHD"))
+      {
+        check(part.body.size() == 28, "Wet fixture MLHD layout differs");
+        std::fill_n(result.begin() + first + 12, 8, 0); // Ignore only the two terrain bounds.
+      }
+    }
+    return result;
+  }
+
+  void checkWetTileSave(std::filesystem::path const& fixture)
+  {
+    constexpr auto root_part = ShadowlandsADTPart::Root;
+    constexpr auto lod_part = ShadowlandsADTPart::Lod;
+    auto const backing = nativeFixture(fixture, "azeroth_31_27.adt");
+    auto const& original_root = backing.part(root_part).bytes;
+    auto const& original_lod = backing.part(lod_part).bytes;
+    check(original_root.size() == 471354 && original_lod.size() == 389272,
+          "Wet fixture differs from stock Forever 71037 sizes");
+    auto const root_tables = Terrain::parse(original_root);
+    auto const lod_tables = Terrain::parse(original_lod);
+    check(Terrain::find(root_tables, Terrain::tag("MH2O"))
+          && Terrain::find(lod_tables, Terrain::tag("MLLD"))
+          && Terrain::find(lod_tables, Terrain::tag("MALP"))
+          && Terrain::find(lod_tables, Terrain::tag("MASD")), "Missing native wet fixture chunks");
+    auto const root_cells = mcnks(original_root);
+    auto canonicalCenter = [&](ForeverSaveOptions& options, unsigned x, unsigned y, float delta)
+    {
+      auto const ordinal = (y / 8) * 16 + (x / 8);
+      MapChunkHeader header{};
+      std::memcpy(&header, root_cells.at(ordinal).data(), sizeof(header));
+      check(header.ix == x / 8 && header.iy == y / 8, "Unexpected wet fixture MCNK ordering");
+      options.chunks = {};
+      options.chunks[ordinal] = editMask(Edit::Height);
+      return canonicalEdit(backing, ordinal, false, false, true, 17 * (y % 8) + 9 + x % 8, delta);
+    };
+
+    ForeverSaveBatch batch;
+    batch.files = {{"already-staged.adt", {7, 42}}};
+    auto const prior = batch.files;
+    ForeverSaveOptions options;
+    options.batch = &batch;
+    unsigned horizon_calls = 0;
+    options.prepare_horizon = [&](auto const& old, auto const& updated, bool heights, bool holes)
+      -> ForeverSaveOptions::HorizonFiles
+    {
+      check(old == original_root && old != updated && heights && !holes,
+            "Wet-tile dry edit gave the horizon callback incorrect inputs");
+      ++horizon_calls;
+      return {{"azeroth.wdl", {18}}};
+    };
+    published.clear();
+    check(!saveNative(backing, {}, options) && batch.files == prior && published.empty(),
+          "Reviewing a wet tile staged content");
+
+    // A dry cell far from the water on this exact wet tile supports native height-only output.
+    auto const dry_edit = canonicalCenter(options, 28, 67, 1.f);
+    check(saveNative(backing, dry_edit, options) && published.empty() && horizon_calls == 1,
+          "Dry edit failed or published part of the wet tile before validation");
+    auto const expected_root_path = backing.source.paths[part_index(root_part)];
+    auto const expected_lod_path = backing.source.paths[part_index(lod_part)];
+    check(batch.files.size() == 4 && batch.files[0] == prior[0]
+          && batch.files[1] == ForeverSaveOptions::HorizonFiles::value_type{"azeroth.wdl", {18}}
+          && batch.files[2].first == expected_root_path && batch.files[3].first == expected_lod_path,
+          "Dry edit staged files beyond ROOT, terrain LOD, and the controlled horizon");
+
+    auto expected_root = original_root;
+    auto const dry_root = Terrain::parse(root_cells.at((67 / 8) * 16 + 28 / 8).subspan(sizeof(MapChunkHeader)));
+    auto const* heights = Terrain::find(dry_root, Terrain::tag("MCVT"));
+    check(heights && heights->body.size() == 580, "Dry fixture cell lacks an authored height grid");
+    auto const sample = heights->body.data() + (17 * (67 % 8) + 9 + 28 % 8) * sizeof(float);
+    float raised;
+    std::memcpy(&raised, sample, sizeof(raised));
+    raised += 1.f;
+    std::memcpy(expected_root.data() + (sample - original_root.data()), &raised, sizeof(raised));
+    check(batch.files[2].second == expected_root, "Dry edit changed unrelated ROOT data, including possible water");
+    check(batch.files[3].second != original_lod
+          && nonTerrainLod(batch.files[3].second) == nonTerrainLod(original_lod),
+          "Dry edit changed native wet LOD data or failed to update terrain LOD");
+
+    auto const after_dry = batch.files;
+    auto const shore_edit = canonicalCenter(options, 109, 26, 2.f);
+    expectFailure(backing, shore_edit, options, "Terrain edit intersects native liquid coverage or its shoreline buffer");
+    check(published.empty() && batch.files == after_dry && horizon_calls == 1,
+          "An unsupported shoreline edit touched earlier staged files or the horizon");
+  }
 }
 
 int verifyNativeSave(int count, char** args)
 {
   try
   {
-    check(count <= 2, "Usage: forever_save [exact-original-asset-directory]");
+    if (count == 3 && std::string_view{args[1]} == "--forever-wet")
+    {
+      checkWetTileSave(args[2]);
+      std::cout << "Forever wet tile save integration passed on exact 71037 assets\n";
+      return 0;
+    }
+    check(count <= 2, "Usage: forever_save [exact-original-asset-directory] or forever_save --forever-wet directory");
     checkNativeSave(nativeFixture({}), false);
     if (count == 2)
       checkNativeSave(nativeFixture(args[1]), true);

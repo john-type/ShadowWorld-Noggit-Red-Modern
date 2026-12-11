@@ -1,9 +1,11 @@
 // This file is part of Noggit3, licensed under GNU General Public License (version 3).
 #include <noggit/formats/adt/TerrainLodUpdater.hpp>
+#include <noggit/formats/adt/ForeverLiquidFootprint.hpp>
 #include <noggit/formats/adt/RetailLiquidLod.hpp>
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -22,6 +24,22 @@ namespace Noggit::Formats::ADT
     // temporaries coexist during inspection/rebuild on the GUI's 1 MiB stack.
     using Heights = std::vector<std::array<float, 145>>;
     constexpr std::size_t grid_count = 129 * 129 + 128 * 128;
+    using LiquidFootprint = std::bitset<128 * 128>;
+    using Triangle = std::array<std::uint16_t, 3>;
+
+    struct GridPoint { int x, y; }; // Half-cell units, including MLVH center vertices.
+    GridPoint grid_point(std::uint16_t vertex)
+    {
+      if (vertex >= grid_count) throw std::runtime_error("Skirt vertex in LOD terrain triangles.");
+      if (vertex < 129 * 129) return {2 * (vertex % 129), 2 * (vertex / 129)};
+      vertex -= 129 * 129;
+      return {2 * (vertex % 128) + 1, 2 * (vertex / 128) + 1};
+    }
+
+    int cross(GridPoint a, GridPoint b, GridPoint p)
+    {
+      return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    }
 
     struct Chunk { std::string name; std::size_t offset, size; };
     std::uint32_t u32(Bytes const& b, std::size_t p)
@@ -229,6 +247,143 @@ namespace Noggit::Formats::ADT
       return result;
     }
 
+    LiquidFootprint verify_liquid_clearance(LiquidFootprint const& footprint,
+                                            Heights const& before, Heights const& after,
+                                            unsigned layout_candidates)
+    {
+      LiquidFootprint protected_lod;
+      if (footprint.none()) return protected_lod;
+
+      for (int y = 0; y < 128; ++y)
+        for (int x = 0; x < 128; ++x)
+        {
+          // MASD's shared apron can depend on samples up to two cells
+          // inside a neighboring tile. We have only this tile's backing files.
+          bool const border = x < 2 || y < 2 || x >= 126 || y >= 126;
+          bool const covered = footprint.test(y * 128 + x);
+          if (!border && !covered) continue;
+
+          auto const chunk = (y / 8) * 16 + x / 8;
+          auto const vertex = (y % 8) * 17 + x % 8;
+          for (int offset : {0, 1, 9, 17, 18})
+            if (before[chunk][vertex + offset] != after[chunk][vertex + offset])
+            {
+              if (!covered)
+                throw std::runtime_error("Terrain edit reaches the shared border of a native liquid tile. "
+                                         "Neighboring liquid data cannot be verified for this edit.");
+              throw std::runtime_error("Terrain edit intersects native liquid coverage or its shoreline buffer "
+                                       "at cell " + std::to_string(x) + "," + std::to_string(y)
+                                       + ". Rebuilding native liquid depth or visibility is unsupported.");
+            }
+
+          // The shared apron above guards ROOT samples taken from neighboring
+          // tiles. Only the liquid footprint matters for this tile's far mesh.
+          if (!covered) continue;
+          for (unsigned layout = 0; layout < 4; ++layout)
+          {
+            if (!(layout_candidates & (1u << layout))) continue;
+            int gx = x, gy = y;
+            if (layout & 1) { gx = 127 - gx; gy = 127 - gy; }
+            if (layout & 2) std::swap(gx, gy);
+            protected_lod.set(gy * 128 + gx);
+          }
+        }
+      return protected_lod;
+    }
+
+    bool crosses_liquid(std::array<GridPoint, 3> const& triangle, LiquidFootprint const& footprint)
+    {
+      auto const& [a, b, c] = triangle;
+      auto const area = cross(a, b, c);
+      auto const min_y = std::max(0, (std::min({a.y, b.y, c.y}) - 1) / 2);
+      auto const min_x = std::max(0, (std::min({a.x, b.x, c.x}) - 1) / 2);
+      auto const max_y = std::min(127, std::max({a.y, b.y, c.y}) / 2);
+      auto const max_x = std::min(127, std::max({a.x, b.x, c.x}) / 2);
+      for (int y = min_y; y <= max_y; ++y)
+        for (int x = min_x; x <= max_x; ++x)
+        {
+          if (!footprint.test(y * 128 + x)) continue;
+          // The bounding box handles the two cell axes. For each of the
+          // triangle's remaining axes, test the cell's four corners. A
+          // skirt can project to a line, so keep its whole bounding box.
+          std::array<GridPoint, 4> const corners{{
+            {2*x, 2*y}, {2*x+2, 2*y}, {2*x, 2*y+2}, {2*x+2, 2*y+2}}};
+          bool separate = false;
+          for (unsigned i = 0; area && i < triangle.size() && !separate; ++i)
+          {
+            auto const from = triangle[i], to = triangle[(i + 1) % triangle.size()];
+            separate = std::all_of(corners.begin(), corners.end(), [&](GridPoint p) {
+              auto const side = cross(from, to, p);
+              return area > 0 ? side < 0 : side > 0;
+            });
+          }
+          if (!separate) return true;
+        }
+      return false;
+    }
+
+    void verify_liquid_lod_clearance(Bytes const& original, LodSamples const& before,
+                                     Bytes const& updated, LiquidFootprint const& footprint)
+    {
+      if (footprint.none()) return;
+      auto const after = read_lod_samples(updated);
+      auto read_triangles = [](Bytes const& lod, LodSamples const& samples, unsigned level) {
+        auto const mlvi = required(samples.chunks, "MLVI");
+        auto const mlll = required(samples.chunks, "MLLL");
+        if (mlvi.size % 2 || mlll.size != 4 * 20)
+          throw std::runtime_error("Cannot verify terrain LOD geometry next to native liquid.");
+        std::set<Triangle> triangles;
+        auto read_range = [&](std::size_t start, std::size_t count) {
+          if (count % 3 || (count && (start > mlvi.size / 2 || count > mlvi.size / 2 - start)))
+            throw std::runtime_error("Cannot verify terrain LOD triangle ranges next to native liquid.");
+          for (std::size_t index = 0; index < count; index += 3)
+          {
+            Triangle triangle{};
+            for (unsigned v = 0; v < triangle.size(); ++v)
+            {
+              auto const pos = mlvi.offset + (start + index + v) * 2;
+              triangle[v] = lod[pos] | (lod[pos + 1] << 8);
+              if (triangle[v] >= samples.values.size())
+                throw std::runtime_error("Cannot verify terrain LOD vertex next to native liquid.");
+            }
+            std::rotate(triangle.begin(), std::min_element(triangle.begin(), triangle.end()), triangle.end());
+            triangles.insert(triangle);
+          }
+        };
+        auto const header = mlll.offset + level * 20;
+        read_range(u32(lod, header + 4), u32(lod, header + 8));
+        read_range(u32(lod, header + 16), u32(lod, header + 12));
+        return triangles;
+      };
+      auto verify_triangle = [&](LodSamples const& samples, Triangle const& triangle) {
+        std::array<GridPoint, 3> points{};
+        for (unsigned i = 0; i < triangle.size(); ++i)
+        {
+          auto const v = triangle[i];
+          points[i] = grid_point(v < grid_count ? v : samples.skirts.at(v - grid_count));
+        }
+        if (crosses_liquid(points, footprint))
+          throw std::runtime_error("Terrain LOD changes would reach native liquid coverage or its shoreline buffer. "
+                                   "Rebuilding native liquid depth or visibility is unsupported.");
+      };
+      for (unsigned level = 0; level < 4; ++level)
+      {
+        auto const old_mesh = read_triangles(original, before, level);
+        auto const new_mesh = read_triangles(updated, after, level);
+        for (auto const& triangle : old_mesh)
+          if (!new_mesh.contains(triangle) || std::any_of(triangle.begin(), triangle.end(), [&](auto v) {
+                return before.values[v] != after.values[v] ||
+                  (v >= grid_count && before.skirts[v - grid_count] != after.skirts[v - grid_count]);
+              }))
+            verify_triangle(before, triangle);
+        for (auto const& triangle : new_mesh)
+          if (!old_mesh.contains(triangle) || std::any_of(triangle.begin(), triangle.end(), [&](auto v) {
+                return v >= grid_count && before.skirts[v - grid_count] != after.skirts[v - grid_count];
+              }))
+            verify_triangle(after, triangle);
+      }
+    }
+
     bool equivalent_heights(std::vector<float> const& a, std::vector<float> const& b)
     {
       // At most 0.001 world units, ten times stricter than the
@@ -318,18 +473,9 @@ namespace Noggit::Formats::ADT
       if (nc.size != 85 * 24 || lc.size != 4 * 20 || ic.size % 2)
         throw std::runtime_error("Invalid Retail LOD quadtree or triangle list size.");
       auto get16 = [&](std::size_t p) { return std::uint16_t(lod.at(p) | (lod.at(p + 1) << 8)); };
-      using Triangle = std::array<std::uint16_t, 3>;
       using Edge = std::pair<std::uint16_t, std::uint16_t>;
-      struct Point { int x, y; }; // Half-cell units, including MLVH center vertices.
-      auto point = [](std::uint16_t v) -> Point {
-        if (v >= grid_count) throw std::runtime_error("Skirt vertex in LOD terrain triangles.");
-        if (v < 129 * 129) return {2 * (v % 129), 2 * (v / 129)};
-        v -= 129 * 129;
-        return {2 * (v % 128) + 1, 2 * (v / 128) + 1};
-      };
-      auto cross = [](Point a, Point b, Point p) {
-        return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-      };
+      using Point = GridPoint;
+      auto const point = grid_point;
       using Line = std::tuple<int, int, int>;
       using Splits = std::map<Line, std::set<std::uint16_t>>;
       auto line = [](Point a, Point b) -> Line {
@@ -870,7 +1016,7 @@ namespace Noggit::Formats::ADT
         skirts[level] = std::move(joined);
       }
       Bytes indices;
-      auto emit = [&](std::vector<std::uint16_t> const& vertices) {
+      auto append_indices = [&](std::vector<std::uint16_t> const& vertices) {
         for (auto v : vertices) { indices.push_back(v & 255); indices.push_back(v >> 8); }
       };
       std::size_t ni = 0;
@@ -886,14 +1032,14 @@ namespace Noggit::Formats::ADT
             throw std::runtime_error("LOD triangle range exceeds its stored size.");
           put32(lod,nc.offset+ni*24,static_cast<std::uint32_t>(indices.size()/2));
           put32(lod,nc.offset+ni*24+4,static_cast<std::uint32_t>(repaired[ni].size()));
-          emit(repaired[ni++]);
+          append_indices(repaired[ni++]);
         }
         if ((indices.size()/2-first)/3 > 65536)
           throw std::runtime_error("LOD hole repair triangle budget exceeded at level " + std::to_string(level));
         put32(lod,p+8,static_cast<std::uint32_t>(indices.size()/2-first));
         put32(lod,p+12,static_cast<std::uint32_t>(skirts[level].size()));
         if (!skirts[level].empty()) put32(lod,p+16,static_cast<std::uint32_t>(indices.size()/2));
-        emit(skirts[level]);
+        append_indices(skirts[level]);
       }
       Bytes rebuilt;
       for (auto const& c : all)
@@ -961,6 +1107,32 @@ namespace Noggit::Formats::ADT
     return calibrated;
   }
 
+  std::vector<std::array<int, 2>> TerrainLodUpdater::changedApronNeighbors(
+    Bytes const& reference_root, Bytes const& updated_root)
+  {
+    auto const before = read_heights(reference_root);
+    auto const after = read_heights(updated_root);
+    std::set<std::array<int, 2>> neighbors;
+    auto edge = [](int half_cell) { return half_cell <= 4 ? -1 : half_cell >= 252 ? 1 : 0; };
+    for (int cy = 0; cy < 16; ++cy)
+      for (int cx = 0; cx < 16; ++cx)
+      {
+        if (cx > 0 && cx < 15 && cy > 0 && cy < 15) continue;
+        auto const chunk = cy * 16 + cx;
+        for (int row = 0, vertex = 0; row < 17; ++row)
+          for (int col = 0; col < (row % 2 ? 8 : 9); ++col, ++vertex)
+          {
+            if (before[chunk][vertex] == after[chunk][vertex]) continue;
+            int const dx = edge(cx * 16 + 2 * col + row % 2);
+            int const dy = edge(cy * 16 + row);
+            if (dx) neighbors.insert({dx, 0});
+            if (dy) neighbors.insert({0, dy});
+            if (dx && dy) neighbors.insert({dx, dy});
+          }
+      }
+    return {neighbors.begin(), neighbors.end()};
+  }
+
   std::vector<std::uint8_t> TerrainLodUpdater::update(
     Bytes const& reference_root, Bytes const& original_lod, Bytes const& updated_root,
     std::string* diagnostics, bool force_refinement, bool preserve_native_samples)
@@ -1003,6 +1175,7 @@ namespace Noggit::Formats::ADT
     }
     auto result = original_lod;
     std::vector<double> sample_deltas;
+    LiquidFootprint protected_liquid;
     bool shape_changed = false;
     if (preserve_native_samples)
     {
@@ -1011,6 +1184,11 @@ namespace Noggit::Formats::ADT
       auto const old_chunks = chunks(reference_root, 0, reference_root.size());
       auto const new_chunks = chunks(updated_root, 0, updated_root.size());
       unchanged_liquid(reference_root, old_chunks, updated_root, new_chunks, "MH2O");
+      if (before == after) return result;
+      if (has_legacy_liquid)
+        throw std::runtime_error("Terrain edits on this tile require an unverified native MCLQ liquid update.");
+      protected_liquid = verify_liquid_clearance(ForeverLiquid::footprint(reference_root, original_lod),
+                                                before, after, inspection.candidate_layouts);
 
       sample_deltas.resize(grid_count);
       std::size_t edited_samples = 0;
@@ -1022,14 +1200,6 @@ namespace Noggit::Formats::ADT
         put_float(result, samples.heights.offset + i * 4, output[i]);
       }
       if (!edited_samples) return result;
-
-      bool const has_native_liquid = has_legacy_liquid
-        || std::any_of(old_chunks.begin(), old_chunks.end(), [](Chunk const& c) { return c.name == "MH2O"; })
-        || std::any_of(samples.chunks.begin(), samples.chunks.end(), [](Chunk const& c) {
-          return c.name == "MLLD" || c.name == "MLLN" || c.name == "MLLI" || c.name == "MLLV";
-        });
-      if (has_native_liquid)
-        throw std::runtime_error("Terrain height edits requiring a native LOD liquid rebuild are unsupported.");
 
       for (std::size_t i = 0; i < samples.skirts.size(); ++i)
       {
@@ -1055,6 +1225,7 @@ namespace Noggit::Formats::ADT
     std::size_t refined = 0, cut = 0;
     auto filled = rebuild_lod_mesh(result, holes, masks_changed, shape_changed || force_refinement,
                                   preserve_native_samples ? &sample_deltas : nullptr, refined, cut);
+    verify_liquid_lod_clearance(original_lod, samples, result, protected_liquid);
     // MLHD terrain bounds include skirt vertices, including appended ones.
     auto const rebuilt_chunks = chunks(result, 0, result.size());
     auto const final_heights = required(rebuilt_chunks, "MLVH");

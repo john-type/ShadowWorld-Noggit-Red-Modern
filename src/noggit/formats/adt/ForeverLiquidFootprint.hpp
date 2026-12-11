@@ -1,0 +1,298 @@
+// This file is part of Noggit3, licensed under GNU General Public License (version 3).
+#pragma once
+
+#include <noggit/formats/adt/RetailLiquidLod.hpp>
+
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <cstddef>
+#include <cstdint>
+#include <map>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace Noggit::Formats::ADT::ForeverLiquid
+{
+  inline constexpr unsigned side = 128;
+  using Footprint = std::bitset<side * side>;
+  using Bytes = RetailLiquid::Bytes;
+  using LiquidKey = std::pair<unsigned, unsigned>;
+
+  namespace detail
+  {
+    inline Bytes const* section(std::vector<RetailLiquid::Chunk> const& chunks, char const* name)
+    {
+      Bytes const* found = nullptr;
+      for (auto const& chunk : chunks)
+        if (chunk.name == name)
+        {
+          if (found) throw std::runtime_error(std::string("Duplicate Forever liquid section: ") + name);
+          found = &chunk.data;
+        }
+      return found;
+    }
+
+    struct RootFootprint
+    {
+      std::map<LiquidKey, Footprint> layers;
+      Footprint active;
+      Footprint attributes;
+    };
+
+    inline bool knownObjectLayout(LiquidKey const& key)
+    {
+      // Exact Forever 1.60.1.71037 LiquidObject/LiquidType records point
+      // to LiquidMaterial 130 (LVF 0) for these observed pairs.
+      constexpr std::array<LiquidKey, 8> known{{
+        {1240, 6017}, {1240, 20303}, {1240, 20335}, {1240, 20346},
+        {1288, 20340}, {1288, 20347}, {1325, 5988}, {1325, 5989},
+      }};
+      return std::find(known.begin(), known.end(), key) != known.end();
+    }
+
+    inline RootFootprint readRoot(Bytes const& data)
+    {
+      using RetailLiquid::word;
+      constexpr unsigned headerSize = 256 * 12;
+      RetailLiquid::range(data, 0, headerSize);
+      std::vector<std::pair<unsigned, unsigned>> ranges;
+      auto checkRange = [&](unsigned offset, unsigned length) {
+        if (offset < headerSize) throw std::runtime_error("Forever MH2O data overlaps its header");
+        RetailLiquid::range(data, offset, length);
+        ranges.emplace_back(offset, length);
+      };
+      RootFootprint result;
+      for (unsigned chunk = 0; chunk < 256; ++chunk)
+      {
+        auto info = word(data, chunk * 12);
+        auto count = word(data, chunk * 12 + 4);
+        auto attributes = word(data, chunk * 12 + 8);
+        if (count > 64 || (!count && (info || attributes)))
+          throw std::runtime_error("Unsupported Forever MH2O layer table");
+        if (!count) continue;
+        checkRange(info, count * 24);
+        auto baseX = chunk % 16 * 8;
+        auto baseY = chunk / 16 * 8;
+        if (attributes)
+        {
+          checkRange(attributes, 16);
+          for (unsigned bit = 0; bit < 64; ++bit)
+            if ((data[attributes + bit / 8] | data[attributes + 8 + bit / 8]) & (1u << (bit % 8)))
+              result.attributes.set((baseY + bit / 8) * side + baseX + bit % 8);
+        }
+        for (unsigned layer = 0; layer < count; ++layer)
+        {
+          auto position = info + layer * 24;
+          auto type = word(data, position, 2);
+          auto objectOrFormat = word(data, position + 2, 2);
+          auto minimum = RetailLiquid::real(data, position + 4);
+          auto maximum = RetailLiquid::real(data, position + 8);
+          unsigned x = data[position + 12], y = data[position + 13];
+          unsigned width = data[position + 14], height = data[position + 15];
+          if (!type || minimum > maximum || !width || !height || x + width > 8 || y + height > 8)
+            throw std::runtime_error("Invalid Forever MH2O layer bounds");
+          unsigned format = objectOrFormat;
+          if (objectOrFormat >= 42)
+          {
+            // The Retail DB2 bridge is not enabled on Forever. Only
+            // recognize verified object-based layouts here.
+            if (!knownObjectLayout({type, objectOrFormat}) || x || y || width != 8 || height != 8)
+              throw std::runtime_error("Unverified Forever MH2O LiquidObject layout");
+            format = 0;
+          }
+          constexpr std::array<unsigned, 4> stride{5, 8, 1, 9};
+          if (format >= stride.size())
+            throw std::runtime_error("Unsupported Forever MH2O vertex format");
+          auto mask = word(data, position + 16);
+          auto vertices = word(data, position + 20);
+          auto samples = (width + 1) * (height + 1);
+          if (mask) checkRange(mask, (width * height + 7) / 8);
+          if (vertices)
+          {
+            checkRange(vertices, samples * stride[format]);
+            if (format != 2)
+              for (unsigned sample = 0; sample < samples; ++sample)
+                (void)RetailLiquid::real(data, vertices + sample * 4);
+          }
+          auto& cells = result.layers[{type, objectOrFormat >= 42 ? objectOrFormat : 0}];
+          for (unsigned bit = 0; bit < width * height; ++bit)
+          {
+            if (mask && !(data[mask + bit / 8] & (1u << (bit % 8)))) continue;
+            auto cell = (baseY + y + bit / width) * side + baseX + x + bit % width;
+            cells.set(cell);
+            result.active.set(cell);
+          }
+        }
+      }
+      std::sort(ranges.begin(), ranges.end());
+      std::size_t end = headerSize;
+      for (auto const& [offset, length] : ranges)
+      {
+        if (offset != end) throw std::runtime_error("Overlapping or unrecognized Forever MH2O data");
+        end += length;
+      }
+      if (end != data.size()) throw std::runtime_error("Unexpected trailing Forever MH2O data");
+      return result;
+    }
+
+    inline Bytes expand(Bytes const& data, std::size_t offset, std::size_t length, std::size_t expected)
+    {
+      RetailLiquid::range(data, offset, length);
+      auto end = offset + length;
+      Bytes result;
+      result.reserve(expected);
+      while (offset < end)
+      {
+        if (end - offset < 2) throw std::runtime_error("Truncated Forever MLLD run");
+        unsigned control = unsigned(data[offset]) * 256 + data[offset + 1];
+        offset += 2;
+        auto count = control & 0x7fffu;
+        bool const fill = (control & 0x8000u) != 0;
+        auto bytes = fill ? 1u : count;
+        if (!count || bytes > end - offset || count > expected - result.size())
+          throw std::runtime_error("Invalid Forever MLLD run");
+        if (fill)
+          result.insert(result.end(), count, data[offset]);
+        else
+          result.insert(result.end(), data.begin() + offset, data.begin() + offset + count);
+        offset += bytes;
+      }
+      if (result.size() != expected) throw std::runtime_error("Incomplete Forever MLLD raster");
+      return result;
+    }
+
+    struct LodFootprint
+    {
+      Footprint depth;
+      Footprint visible;
+    };
+
+    inline LodFootprint readDepthVisibility(Bytes const& data)
+    {
+      using RetailLiquid::word;
+      if (word(data, 0) != 7 || word(data, 8) != 0)
+        throw std::runtime_error("Unsupported Forever MLLD format");
+      auto depthLength = word(data, 4, 2);
+      auto visibilityLength = word(data, 6, 2);
+      auto end = 12 + depthLength + visibilityLength;
+      if (data.size() != (end + 3u) / 4u * 4u
+          || !std::all_of(data.begin() + end, data.end(), [](auto value) { return value == 0; }))
+        throw std::runtime_error("Invalid Forever MLLD length or padding");
+      auto depth = expand(data, 12, depthLength, side * side);
+      auto visibility = expand(data, 12 + depthLength, visibilityLength, side * side / 8);
+      LodFootprint result;
+      for (unsigned cell = 0; cell < side * side; ++cell)
+      {
+        result.depth.set(cell, depth[cell] != 0);
+        result.visible.set(cell, (visibility[cell / 8] & (1u << (cell % 8))) != 0);
+      }
+      return result;
+    }
+
+    inline Footprint readPatches(Bytes const& raster, Bytes const& patches, RootFootprint const& root)
+    {
+      // Protect the whole native MALP rectangle, including dry cells inside
+      // it. The opaque paired MASD raster is retained byte-for-byte.
+      constexpr unsigned patchSize = 32;
+      if (raster.size() != 132 * 132 * 8 || patches.empty() || patches.size() % patchSize
+          || patches.size() / patchSize > 256)
+        throw std::runtime_error("Unverified Forever MALP/MASD layout");
+      for (std::size_t offset = 0; offset < raster.size(); offset += 2)
+        if ((RetailLiquid::word(raster, offset, 2) & 0x7c00u) == 0x7c00u)
+          throw std::runtime_error("Non-finite Forever MASD half-float value");
+      std::map<LiquidKey, Footprint> protectedLayers;
+      Footprint result;
+      for (std::size_t offset = 0; offset < patches.size(); offset += patchSize)
+      {
+        unsigned x0 = patches[offset], y0 = patches[offset + 1];
+        unsigned x1 = patches[offset + 2], y1 = patches[offset + 3];
+        auto key = LiquidKey{RetailLiquid::word(patches, offset + 4, 2),
+                             RetailLiquid::word(patches, offset + 6, 2)};
+        auto minimum = RetailLiquid::real(patches, offset + 16);
+        auto maximum = RetailLiquid::real(patches, offset + 20);
+        if (x0 >= x1 || x1 > side || y0 >= y1 || y1 > side || minimum > maximum
+            || !root.layers.contains(key))
+          throw std::runtime_error("Unverified Forever MALP bounds or liquid");
+        auto& layer = protectedLayers[key];
+        for (unsigned y = y0; y < y1; ++y)
+          for (unsigned x = x0; x < x1; ++x)
+          {
+            layer.set(y * side + x);
+            result.set(y * side + x);
+          }
+      }
+      for (auto const& [key, active] : root.layers)
+      {
+        auto found = protectedLayers.find(key);
+        if (active.any() && (found == protectedLayers.end() || (active & ~found->second).any()))
+          throw std::runtime_error("Forever MALP does not cover its active MH2O liquid");
+      }
+      return result;
+    }
+
+    inline Footprint includePerimeter(Footprint const& covered)
+    {
+      Footprint result = covered;
+      for (unsigned y = 0; y < side; ++y)
+        for (unsigned x = 0; x < side; ++x)
+          if (covered.test(y * side + x))
+            for (unsigned neighborY = y ? y - 1 : y; neighborY <= std::min(y + 1, side - 1); ++neighborY)
+              for (unsigned neighborX = x ? x - 1 : x; neighborX <= std::min(x + 1, side - 1); ++neighborX)
+                result.set(neighborY * side + neighborX);
+      return result;
+    }
+  }
+
+  // Describes only verified terrain/liquid overlap. A caller must also
+  // preserve the original liquid payloads, reject legacy MCLQ, and guard
+  // uncertain tile-edge dependencies before accepting a terrain edit.
+  inline Footprint footprint(Bytes const& root, Bytes const& lod)
+  {
+    auto const rootChunks = RetailLiquid::chunks(root);
+    auto const lodChunks = RetailLiquid::chunks(lod);
+    auto const* primary = detail::section(rootChunks, "MH2O");
+    auto const* depth = detail::section(lodChunks, "MLLD");
+    auto const* raster = detail::section(lodChunks, "MASD");
+    auto const* patches = detail::section(lodChunks, "MALP");
+    auto hasLegacyMesh = std::any_of(lodChunks.begin(), lodChunks.end(), [](auto const& chunk) {
+      return chunk.name == "MLLN" || chunk.name == "MLLI" || chunk.name == "MLLV";
+    });
+    if (hasLegacyMesh || (raster == nullptr) != (patches == nullptr))
+      throw std::runtime_error("Unverified Forever liquid LOD layout");
+    if (!primary && !depth && !raster)
+      return {};
+    if (!primary || !depth)
+      throw std::runtime_error("Cannot verify Forever MH2O and LOD liquid coverage together");
+
+    auto liquid = detail::readRoot(*primary);
+    auto lodLayers = detail::readDepthVisibility(*depth);
+    if (liquid.active != lodLayers.visible)
+      throw std::runtime_error("Forever MH2O and MLLD visibility differ");
+    auto covered = liquid.active | liquid.attributes | lodLayers.depth;
+    if (raster) covered |= detail::readPatches(*raster, *patches, liquid);
+    return detail::includePerimeter(covered);
+  }
+
+  // A strictly dry companion LOD has the empty water bounds and no liquid
+  // chunks. An unverified companion must never be treated as dry.
+  inline bool hasApronRisk(Bytes const& lod)
+  {
+    auto const parts = RetailLiquid::chunks(lod);
+    auto const* version = detail::section(parts, "MVER");
+    auto const* header = detail::section(parts, "MLHD");
+    auto const* heights = detail::section(parts, "MLVH");
+    if (!version || version->size() != 4 || RetailLiquid::word(*version, 0) != 18
+        || !header || header->size() != 28 || !heights || heights->size() % 4
+        || heights->size() < (129 * 129 + 128 * 128) * 4)
+      throw std::runtime_error("Unverified Forever terrain LOD for a neighboring liquid apron");
+    if (RetailLiquid::real(*header, 20) != 1.f || RetailLiquid::real(*header, 24) != -1.f)
+      return true;
+    return std::any_of(parts.begin(), parts.end(), [](auto const& chunk) {
+      return chunk.name == "MLLD" || chunk.name == "MLLN" || chunk.name == "MLLI"
+          || chunk.name == "MLLV" || chunk.name == "MASD" || chunk.name == "MALP";
+    });
+  }
+}

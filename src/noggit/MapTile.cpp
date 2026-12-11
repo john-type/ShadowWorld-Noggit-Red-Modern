@@ -5,7 +5,9 @@
 #include <noggit/Log.h>
 #include <noggit/MapChunk.h>
 #include <noggit/MapTile.h>
+#include <noggit/formats/adt/ForeverLiquidFootprint.hpp>
 #include <noggit/formats/adt/ShadowlandsADTCodec.hpp>
+#include <noggit/formats/adt/TerrainLodUpdater.hpp>
 #include <noggit/DerivedMapState.hpp>
 #include <noggit/Misc.h>
 #include <noggit/Model.h>
@@ -31,6 +33,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -683,9 +686,42 @@ bool MapTile::save(World* world, bool save_using_mclq_liquids, derived_save_poli
     }
     forever_save.object_uids = _forever_object_edits;
     forever_save.batch = batch;
-    forever_save.prepare_horizon = [this, world, batch](auto const& original, auto const& updated,
-                                                        bool heights, bool holes)
+    forever_save.prepare_horizon = [this, world, batch, client_data](auto const& original, auto const& updated,
+                                                                     bool heights, bool holes)
     {
+      if (heights)
+      {
+        using namespace Noggit::Formats::ADT;
+        for (auto const& [dx, dz] : TerrainLodUpdater::changedApronNeighbors(original, updated))
+        {
+          auto const x = static_cast<int>(index.x) + dx;
+          auto const z = static_cast<int>(index.z) + dz;
+          if (x < 0 || x >= 64 || z < 0 || z >= 64 || !world->mapIndex.hasTile(TileIndex(x, z)))
+            continue;
+
+          auto const coordinates = std::to_string(x) + "," + std::to_string(z);
+          auto const& map = world->basename;
+          auto const path = "world/maps/" + map + "/" + map + "_" + std::to_string(x) + "_"
+            + std::to_string(z) + "_lod.adt";
+          bool wet;
+          try
+          {
+            BlizzardArchive::ClientFile neighbor(BlizzardArchive::Listfile::FileKey(path), client_data);
+            if (neighbor.isEof() || !neighbor.getSize())
+              throw std::runtime_error("Missing native terrain LOD");
+            auto const* begin = reinterpret_cast<std::uint8_t const*>(neighbor.getBuffer());
+            wet = ForeverLiquid::hasApronRisk({begin, begin + neighbor.getSize()});
+          }
+          catch (std::exception const& error)
+          {
+            throw std::runtime_error("Cannot verify the native liquid border of neighboring Forever tile "
+                                     + coordinates + ": " + error.what());
+          }
+          if (wet)
+            throw std::runtime_error("Terrain height edit reaches the shared liquid border of neighboring Forever tile "
+                                     + coordinates + ".");
+        }
+      }
       return world->horizon.prepareForeverSave(index, original, updated, heights, holes,
                                                 batch ? &batch->files : nullptr);
     };

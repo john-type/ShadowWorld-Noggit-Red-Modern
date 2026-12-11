@@ -6,6 +6,7 @@ enable_testing()
 
 set(NOGGIT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../src")
 set(NOGGIT_FOREVER_FIXTURE_DIR "" CACHE PATH "Directory containing the original Forever 71037 azeroth_31_28 split tile")
+set(NOGGIT_FOREVER_WET_FIXTURE_DIR "" CACHE PATH "Directory containing the original Forever 71037 azeroth_31_27 ROOT and LOD")
 function(noggit_test name)
   cmake_parse_arguments(TEST "" "" "ARGS" ${ARGN})
   add_executable(${name} ${TEST_UNPARSED_ARGUMENTS})
@@ -24,6 +25,10 @@ target_include_directories(retail_asset_loading PRIVATE "${NOGGIT_SOURCE}/extern
 noggit_test(uid_geometry uid_geometry.cpp "${NOGGIT_SOURCE}/noggit/formats/adt/UidRepairGeometry.cpp")
 noggit_test(terrain_lod_updater terrain_lod_updater.cpp
   "${NOGGIT_SOURCE}/noggit/formats/adt/TerrainLodUpdater.cpp")
+if(NOGGIT_FOREVER_WET_FIXTURE_DIR)
+  add_test(NAME forever_native_wet_terrain_71037
+    COMMAND terrain_lod_updater --forever-wet "${NOGGIT_FOREVER_WET_FIXTURE_DIR}")
+endif()
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
@@ -41,6 +46,16 @@ if(Python3_Interpreter_FOUND)
   target_include_directories(forever_native_save PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
   if(NOGGIT_FOREVER_FIXTURE_DIR)
     add_test(NAME forever_native_save_71037 COMMAND forever_native_save "${NOGGIT_FOREVER_FIXTURE_DIR}")
+  endif()
+  if(NOGGIT_FOREVER_WET_FIXTURE_DIR)
+    if(EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_27_tex0.adt"
+        AND EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_27_obj0.adt"
+        AND EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_31_27_obj1.adt")
+      add_test(NAME forever_native_wet_save_71037
+        COMMAND forever_native_save --forever-wet "${NOGGIT_FOREVER_WET_FIXTURE_DIR}")
+    else()
+      message(STATUS "Full wet export regression also needs azeroth_31_27 TEX0, OBJ0, and OBJ1 assets.")
+    endif()
   endif()
   set(save_modes_source "${CMAKE_CURRENT_BINARY_DIR}/forever-save-modes-regression.cpp")
   set(save_modes_tool "${CMAKE_CURRENT_LIST_DIR}/../tools/prepare-forever-save-modes-regression.py")

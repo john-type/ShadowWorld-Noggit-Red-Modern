@@ -78,6 +78,8 @@ if(Python3_Interpreter_FOUND)
   if(Python3_VERSION VERSION_GREATER_EQUAL "3.10")
     add_test(NAME forever_liquid_reference
       COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/test_forever_liquid_reference.py")
+    add_test(NAME forever_shoreline_publication
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/test_forever_shoreline_publication.py")
     if(NOGGIT_FOREVER_LIQUID_REFERENCE_DIR)
       add_test(NAME forever_liquid_reference_71037
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/test_forever_liquid_reference.py"

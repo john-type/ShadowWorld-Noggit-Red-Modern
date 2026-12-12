@@ -20,6 +20,8 @@ The two coarsest stored LODs keep their stock terrain surface. Levels 2 and 3 re
 
 ## Generate and check the lab files
 
+Use the version 1 publication manifest for the exact replacement identities, dependency baseline and rollback requirements. The offline check verifies loose files, and the cold-launch steps verify the client's effective resolution. [CASCEditor publication handoff](forever-shoreline-publication.md)
+
 Prepare original 71037 Azeroth files using the experiment manifest. The lab checks the target and its eight neighbors, the WDT, WDL and occlusion asset, and 31,26's TEX0, OBJ0 and OBJ1. Confirm that the experiment names the stock WDT tile and FileDataIDs. Record the repository commit and keep the authenticated inputs separate from the test client. [Exact input list and SHA-256 values](../tests/fixtures/forever-shoreline-experiment-71037.json) · [Stock asset extraction](forever-azeroth-export-validation.md#export-the-original-assets)
 
 In the pinned Visual Studio Developer PowerShell at the repository root, build the standalone terrain helper. Choose paths for your asset directory and a new output directory. [Windows tools and setup](forever-windows-build.md)

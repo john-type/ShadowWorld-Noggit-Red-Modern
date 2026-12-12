@@ -4,6 +4,8 @@ The isolated experiment produced a structurally validated ROOT and LOD pair for 
 
 ## Reproduce the isolated pair
 
+The preserved pair now has a machine-readable publication manifest for CASCEditor. It pins both replacements, the 22 verify-only controls and the evidence required for rollback. [Publication manifest and handoff](forever-shoreline-publication.md)
+
 Extract the 24 original assets in the pinned manifest into one external directory. The lab checks the build manifest, WDT tile presence and MAID FileDataIDs, CASC content keys, lengths, and SHA-256 values. This authenticates the target, its eight ROOT/LOD neighbors, WDT, WDL, occlusion, and the target TEX0, OBJ0 and OBJ1. WDL and occlusion use the regular Forever horizon routines as independent preservation checks. All changes stay in the experimental directory. [Pinned assets and build provenance](../tests/fixtures/forever-shoreline-experiment-71037.json) · [Read-only CASC extraction](forever-azeroth-export-validation.md#export-the-original-assets)
 
 Build the standalone terrain helper from the test project. This target is separate from the Noggit executable. Use Python 3.10 or newer. The example takes the same Windows x64 toolset as the Phase 2 build. [Pinned Visual Studio configuration](forever-windows-build.md)

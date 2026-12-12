@@ -5,7 +5,7 @@ from itertools import groupby
 from math import floor
 from struct import pack
 
-from .formats import OBJECT_FORMATS, SIDE, decode_mlld as decode_mlld, float32
+from .formats import SIDE, decode_mlld as decode_mlld, float32
 
 CELL_COUNT = SIDE * SIDE
 NATIVE_OCEAN = (1250, 42)
@@ -50,7 +50,7 @@ def encode_rle(raw):
 
 
 def encode_mlld(depth, visibility):
-    """Encode format 7 depth bytes and an expanded row-major 0/1 visibility raster."""
+    """Encode RLE depth and choose a visibility stream from the observed profiles."""
     if len(depth) != CELL_COUNT or len(visibility) != CELL_COUNT:
         raise ValueError("MLLD requires two 128×128 expanded rasters")
     if any(visible not in (0, 1) for visible in visibility):
@@ -60,7 +60,11 @@ def encode_mlld(depth, visibility):
         packed[index // 8] |= visible << (index % 8)
     depth_stream = encode_rle(depth)
     visibility_stream = encode_rle(packed)
-    result = pack("<IHHI", 7, len(depth_stream), len(visibility_stream), 0)
+    encoding = 7
+    if len(visibility_stream) > len(packed):
+        encoding = 3
+        visibility_stream = bytes(packed)
+    result = pack("<IHHI", encoding, len(depth_stream), len(visibility_stream), 0)
     result += depth_stream + visibility_stream
     return result + bytes(-len(result) % 4)
 
@@ -136,11 +140,12 @@ def candidate_mh2o_attributes(tile):
     return candidates
 
 
-def _vertex_candidates(tile):
+def candidate_vertex_depths(tile):
+    """Derive native format 0 vertex bytes without reading the original depths."""
     result = []
     for index, layer in enumerate(tile.layers):
         key = layer.type_id, layer.selector
-        if OBJECT_FORMATS.get(key) != 0 or layer.heights is None or layer.depths is None:
+        if layer.vertex_format != 0 or layer.heights is None:
             continue
         ocean = key == NATIVE_OCEAN
         terrain = tile.terrain[layer.chunk_y * 16 + layer.chunk_x]
@@ -163,21 +168,38 @@ def _vertex_candidates(tile):
     return result
 
 
+def _vertex_candidates(tile):
+    return [(index, layer, candidate) for index, layer, candidate in candidate_vertex_depths(tile)
+            if layer.depths is not None]
+
+
 def _vertex_comparison(tile, candidates):
     report = {"ocean_samples": 0, "ocean_mismatches": 0, "non_ocean_samples": 0,
               "non_ocean_mismatches": 0, "other_layers": len(tile.layers) - len(candidates),
+              "referenced_samples": 0, "referenced_mismatches": 0,
+              "unreferenced_samples": 0, "unreferenced_mismatches": 0, "unreferenced_stock_nonzero": 0,
               "mismatch_examples": []}
     for _, layer, candidate in candidates:
         key = layer.type_id, layer.selector
         category = "ocean" if key == NATIVE_OCEAN else "non_ocean"
         report[f"{category}_samples"] += len(candidate)
+        full_mask = (1 << (layer.width * layer.height)) - 1
+        full = layer.mask & full_mask == full_mask
         for vertex, (value, stock) in enumerate(zip(candidate, layer.depths)):
+            y, x = divmod(vertex, layer.width + 1)
+            referenced = full or any(0 <= col < layer.width and 0 <= row < layer.height
+                                     and layer.mask & (1 << (row * layer.width + col))
+                                     for row in (y - 1, y) for col in (x - 1, x))
+            coverage = "referenced" if referenced else "unreferenced"
+            report[f"{coverage}_samples"] += 1
+            report["unreferenced_stock_nonzero"] += not referenced and stock != 0
             if value != stock:
                 report[f"{category}_mismatches"] += 1
+                report[f"{coverage}_mismatches"] += 1
                 if len(report["mismatch_examples"]) < 12:
-                    y, x = divmod(vertex, layer.width + 1)
                     report["mismatch_examples"].append({"chunk": (layer.chunk_x, layer.chunk_y),
                                                         "liquid": key, "vertex": (x, y),
+                                                        "referenced_by_mask": referenced,
                                                         "candidate": value, "stock": stock})
     return report
 

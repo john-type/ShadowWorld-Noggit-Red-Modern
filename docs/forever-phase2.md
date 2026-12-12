@@ -8,7 +8,7 @@ Manual Windows Release x64 testing on Forever 1.60.1.71037 establishes `075765be
 
 A separate adjustment closer to water on 31,26 still reached protected coverage in an ordinary LOD 0 terrain face. Its unchanged points were `(128,32)` at approximately −3.08664989 yards and `(112,48)` at −5.07688618. Its third point, `(125,61)`, rose from 7.30400705 to 10.6241674 yards. This remains a shoreline limitation of the exporter. The manually confirmed results cover Noggit save and reopen. Rendering, distant culling, and collision in the WoW client remain separate acceptance checks.
 
-The next milestone is a stock-data reference for native liquid generation. Its calculations run offline, and the existing transactional terrain, skirt, water, and object checks remain in the editor. CASCEditor publication research proceeds independently with cascette-rs. [Native liquid reference and reproduction plan](forever-liquid-reference.md)
+The offline liquid reference now includes a separate 41-tile holdout, supported MALP edge and corner inference, and controlled authored shoreline and underwater candidates. Native publication remains gated on unresolved MASD propagation, complex patch subdivisions and client validation. The existing transactional terrain, skirt, water, and object checks remain in the editor. CASCEditor publication research proceeds independently with cascette-rs. [Native liquid reference and reproduction plan](forever-liquid-reference.md)
 
 ## What Phase 1's comparison found
 
@@ -168,7 +168,7 @@ The exporter validates the original envelope and both candidate OBJ1 tables befo
 
 ### Native liquid regeneration research
 
-The expanded 34-tile analysis now lives in the [native liquid reference guide](forever-liquid-reference.md). The paragraphs below record the earlier investigation that informed the exporter guards.
+The 34-tile discovery and 41-tile holdout analyses now live in the [native liquid reference guide](forever-liquid-reference.md). The paragraphs below record the earlier investigation that informed the exporter guards.
 
 - The exact 33,49 River and lake tile has 145 active sloped river cells (`1288`, selector `20347`) and 1,368 lake cells. On a separate exact mixed tile, 31,50, 1,716 of 2,348 wet cells have two authored layers and 14 have three. MASD picks the highest active upper-left surface height. In contrast, all 2,348 cells in 31,50 map to `MALP` rectangles for the **first** authored layer. A one-patch-per-layer rebuild would create records absent from the original. [Azeroth 33,49 ROOT](https://forever.rexas.tools/api/file/778232?builds=wowf%401.60.1.71037) · [Azeroth 31,50 ROOT](https://forever.rexas.tools/api/file/777837?builds=wowf%401.60.1.71037)
 - Across the six sampled tiles, `MASD` signed-water eligibility matched exactly when an active layer exists and the lowest ROOT corner is below the highest active upper-left water height. Eligible cells whose five-sample depth is zero were the observed zero-distance shoreline seeds. The fixtures do not distinguish whether the center also participates in eligibility. An exact Euclidean transform from the stock seeds matched 104,506 of 104,544 absolute half-float distances, and the nearest tied seeds reproduced 101,243 of 102,040 nonzero directions. The sweep and direction tie policy still leave mismatches. The dense surface-height field on dry ground also requires further validation. [Native liquid format reference](https://wowdev.wiki/ADT/v18#MASD_(Forever))

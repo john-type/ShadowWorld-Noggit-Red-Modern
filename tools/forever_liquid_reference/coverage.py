@@ -151,11 +151,14 @@ def _centers(faces, points, heights, water):
         "neither_below_liquid": 0,
         "root_at_liquid_height": 0,
         "lod_at_liquid_height": 0,
+        "opposite_sides_of_corner_height_range": 0,
+        "datum_disagreements_within_corner_height_range": 0,
+        "datum_disagreements_at_constant_height": 0,
     }
     for cell, (numerator, area) in estimates.items():
         if cell in conflicting:
             continue
-        liquid, root_center = water[cell]
+        liquid, root_center, low, high = water[cell]
         root_below, lod_below = root_center < liquid, numerator < liquid * area
         label = ("both_below_liquid" if root_below and lod_below else
                  "only_root_below_liquid" if root_below else
@@ -163,6 +166,13 @@ def _centers(faces, points, heights, water):
         counts[label] += 1
         counts["root_at_liquid_height"] += root_center == liquid
         counts["lod_at_liquid_height"] += numerator == liquid * area
+        if root_below != lod_below:
+            separated = ((root_center < low and numerator > high * area)
+                         or (root_center > high and numerator < low * area))
+            key = ("opposite_sides_of_corner_height_range" if separated
+                   else "datum_disagreements_within_corner_height_range")
+            counts[key] += 1
+            counts["datum_disagreements_at_constant_height"] += low == high
     return counts, degenerate
 
 
@@ -231,13 +241,19 @@ def analyze(tile: Tile) -> dict:
         report["status"] = "unverified_orientation"
         return report
 
-    # Use the verified top layer's upper-left datum for both comparisons.
-    # This does not model interpolation of a sloped rendered liquid surface.
-    water = {
-        (x, y): (_integer_height(max(layer.heights[0] for layer in layers)),
-                 _integer_height(tile.terrain_cell(x, y)[4]))
-        for (x, y), layers in tile.cells.items() if layers and all(layer.heights is not None for layer in layers)
-    }
+    # Measure against the highest authored upper-left datum. The highest
+    # active layer is also bounded by max(layer minimum) and max(layer maximum)
+    # for interpolation from the four corners. This leaves the client layer
+    # selection and rendered surface unresolved.
+    water = {}
+    for cell, layers in tile.cells.items():
+        if layers and all(layer.heights is not None for layer in layers):
+            water[cell] = (
+                _integer_height(max(layer.heights[0] for layer in layers)),
+                _integer_height(tile.terrain_cell(*cell)[4]),
+                _integer_height(max(min(layer.heights) for layer in layers)),
+                _integer_height(max(max(layer.heights) for layer in layers)),
+            )
     report["status"] = "measured"
     report["liquid_cells_without_decoded_height"] = len(tile.cells) - len(water)
     points = [_point(vertex, layout) for vertex in range(TERRAIN_COUNT)]

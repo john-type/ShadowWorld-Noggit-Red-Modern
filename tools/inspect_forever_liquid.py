@@ -7,8 +7,8 @@ import json
 from pathlib import Path
 from struct import unpack_from
 
-from forever_liquid_reference import coverage, depth, patches, seams, shoreline, surfaces
-from forever_liquid_reference.formats import FormatError, chunk_map, decode_tile, read_chunks
+from forever_liquid_reference import coverage, depth, edits, patches, seams, shoreline, surfaces
+from forever_liquid_reference.formats import FormatError, OBJECT_FORMATS, chunk_map, decode_tile, read_chunks
 
 DEFAULT_MANIFEST = Path(__file__).resolve().parents[1] / "tests/fixtures/forever-liquid-reference-71037.json"
 BUILD = "1.60.1.71037"
@@ -33,16 +33,51 @@ def read_asset(assets, record):
     data = source.read_bytes()
     if hashlib.sha256(data).hexdigest() != record["sha256"]:
         raise FormatError(f"SHA-256 mismatch for {source}")
+    if "size" in record and len(data) != record["size"]:
+        raise FormatError(f"CASC decompressed size mismatch for {source}")
+    if ("cascContentKey" in record
+            and hashlib.md5(data, usedforsecurity=False).hexdigest() != record["cascContentKey"]):
+        raise FormatError(f"CASC content key mismatch for {source}")
     return data
+
+
+def read_wdt(assets, manifest):
+    """Authenticate the WDT and require both complete tile tables."""
+    wdt = chunk_map(read_chunks(read_asset(assets, manifest["wdt"])))
+    if len(wdt.get("MAIN", b"")) != 64 * 64 * 8 or len(wdt.get("MAID", b"")) != 64 * 64 * 32:
+        raise FormatError("the WDT requires complete MAIN and MAID tables")
+    return wdt
+
+
+def wdt_present_tiles(wdt):
+    """Return every authored ADT in the WDT, including tiles outside the corpus."""
+    return frozenset((i % 64, i // 64) for i in range(64 * 64)
+                     if unpack_from("<I", wdt["MAIN"], i * 8)[0] & 1)
+
+
+def manifest_liquid_layouts(manifest):
+    layouts = {}
+    for row in manifest.get("liquidLayouts", []):
+        type_id = row["typeId"]
+        selector = row["selector"]
+        material = row["materialId"]
+        layout = row["vertexFormat"]
+        key = type_id, selector
+        if (any(type(value) is not int for value in (type_id, selector, material, layout))
+                or not 1 <= type_id <= 65535 or not 6 <= selector <= 65535
+                or material <= 0 or not 0 <= layout <= 5 or key in layouts or key in OBJECT_FORMATS):
+            raise FormatError(f"invalid or duplicate manifest LiquidObject layout {row!r}")
+        layouts[key] = layout
+    return layouts
 
 
 def load_corpus(assets, manifest_path):
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if (manifest.get("formatVersion"), manifest.get("product"), manifest.get("build")) != (1, "wowf", BUILD):
         raise FormatError("expected a version 1 wowf manifest for 1.60.1.71037")
-    wdt = chunk_map(read_chunks(read_asset(assets, manifest["wdt"])))
-    if len(wdt.get("MAIN", b"")) != 64 * 64 * 8 or len(wdt.get("MAID", b"")) != 64 * 64 * 32:
-        raise FormatError("the WDT requires complete MAIN and MAID tables")
+    wdt = read_wdt(assets, manifest)
+    present_tiles = wdt_present_tiles(wdt)
+    layouts = manifest_liquid_layouts(manifest)
     tiles, sources = {}, {}
     for entry in manifest["tiles"]:
         x, y = entry["x"], entry["y"]
@@ -50,8 +85,7 @@ def load_corpus(assets, manifest_path):
         if not (0 <= x < 64 and 0 <= y < 64) or key in sources:
             raise FormatError(f"invalid or duplicate manifest tile {x},{y}")
         tile_index = y * 64 + x
-        flags, = unpack_from("<I", wdt["MAIN"], tile_index * 8)
-        if not flags & 1:
+        if key not in present_tiles:
             raise FormatError(f"WDT marks tile {x},{y} absent")
         ids = unpack_from("<8I", wdt["MAID"], tile_index * 32)
         if not ids[0] or not ids[4] or (ids[0], ids[4]) != (entry["root"]["fileDataID"], entry["lod"]["fileDataID"]):
@@ -59,7 +93,7 @@ def load_corpus(assets, manifest_path):
         root = read_asset(assets, entry["root"])
         lod = read_asset(assets, entry["lod"])
         try:
-            tiles[key] = decode_tile(x, y, root, lod)
+            tiles[key] = decode_tile(x, y, root, lod, liquid_formats=layouts)
         except FormatError as error:
             raise FormatError(f"tile {x},{y}: {error}") from error
         sources[key] = entry
@@ -70,13 +104,24 @@ def load_corpus(assets, manifest_path):
 
 def report_for(args):
     manifest, sources, tiles = load_corpus(args.assets, args.manifest)
-    selected = set(args.tile) if args.tile else set(tiles)
+    analyze = args.command == "analyze"
+    edit_path = getattr(args, "edits", None)
+    authored = not analyze and (getattr(args, "authored", False) or edit_path is not None)
+    edited = set()
+    if edit_path is not None:
+        spec = json.loads(edit_path.read_text(encoding="utf-8"))
+        pending = edits.apply_edits(tiles, spec, expected_tiles=wdt_present_tiles(read_wdt(args.assets, manifest)))
+        edited = {key for key in tiles if pending[key] is not tiles[key]}
+        tiles = pending
+    selected = set(args.tile) if args.tile else edited or set(tiles)
     missing = selected - tiles.keys()
     if missing:
         raise FormatError(f"selected coordinates absent from the manifest: {sorted(missing)}")
-    analyze = args.command == "analyze"
     result = {"formatVersion": 1, "mode": PROFILES[args.command], "product": "wowf",
               "build": BUILD, "map": manifest["map"], "authenticated_source_tiles": len(tiles), "tiles": []}
+    if authored:
+        result["input"] = "authored_root_terrain_and_layers"
+        result["edited_tiles"] = sorted(edited)
     modules = {"depth": depth, "shoreline": shoreline, "surface": surfaces, "patches": patches}
     for x, y in sorted(selected):
         tile = tiles[x, y]
@@ -85,8 +130,11 @@ def report_for(args):
                  "active_cells": len(tile.cells), "layer_records": len(tile.layers),
                  "legacy_mesh_records": len(tile.legacy_mesh),
                  "unknown_vertex_layouts": sum(layer.heights is None for layer in tile.layers)}
-        for name, module in modules.items():
-            entry[name] = module.analyze(tile, tiles) if analyze else module.generate(tile, tiles)
+        if authored:
+            entry.update(edits.generate_authored(tile, tiles))
+        else:
+            for name, module in modules.items():
+                entry[name] = module.analyze(tile, tiles) if analyze else module.generate(tile, tiles)
         if analyze and args.terrain_lod:
             entry["terrain_lod"] = coverage.analyze(tile)
         result["tiles"].append(entry)
@@ -122,6 +170,8 @@ def main():
             tool.add_argument("--terrain-lod", action="store_true", help="include projected native LOD coverage analysis")
         else:
             tool.add_argument("--output", type=Path, required=True, help="new JSON sidecar for research only")
+            tool.add_argument("--authored", action="store_true", help="derive candidates without native derived input")
+            tool.add_argument("--edits", type=Path, help="apply an authored terrain and liquid edit JSON in memory")
     args = parser.parse_args()
     try:
         result = report_for(args)

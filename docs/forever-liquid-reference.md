@@ -13,7 +13,7 @@ python -B tools/inspect_forever_liquid.py generate --assets C:/NoggitLab/Liquid7
 
 The tool verifies every asset hash and checks each ROOT and LOD FileDataID against the WDT's MAID table. Use `--tile X,Y` repeatedly to select report rows while retaining the other authenticated tiles as neighbor inputs. A version-1 manifest with fewer entries can describe a partial neighborhood. Missing neighbors produce unknown apron samples. When both neighboring candidates are selected, the sidecar reports matching and differing channel words and counts the unknown samples separately. Existing report files are protected, and the generator writes JSON sidecars only. Include `--terrain-lod` for exact stock terrain-contact measurements.
 
-The report keeps authored bytes, predictions, decoded matches, and byte-for-byte matches separate. Sidecar payloads are individual research components. MLLD uses the authored masks and depth plane as input, while the MH2O depth calculation is emitted and checked independently. MALP byte replay retains the stock rectangles and tessellation metadata. Its independent geometry candidate has no native tessellation encoding.
+The report records both decoded comparisons and byte-for-byte matches. In ordinary `generate` mode, MLLD uses the archived MH2O depth plane and MALP byte replay uses archived rectangles and tessellation fields. Use `generate --authored` for a separate candidate that rebuilds depth from terrain and the active liquid layers, with no access to the archived derived data during generation.
 
 ## Authenticated stock results
 
@@ -31,20 +31,75 @@ The report keeps authored bytes, predictions, decoded matches, and byte-for-byte
 
 The measurements use x-fast indexing for the 132×132 MASD raster, an interior offset of two cells, and a four-sample overlap for cardinal neighbors. For a diagonal neighbor, the overlap is 4×4. Where two known neighbors disagree in a window-dependent channel, preserve both readings in the investigation. [ADT/v18 native format reference](https://wowdev.wiki/ADT/v18)
 
+## Independent holdout and follow-up results
+
+The independent 41-tile set was selected for discriminating geometry before evaluating the new hypotheses. It has 36 wet and five dry tiles, 154,586 active cells, 7,149 cells with overlapping liquid layers, and 800 sloped cells. It includes a sea-to-river transition, overlapping river and lake water at different elevations, sparse shore tiles, adjacent dry controls, and a large coastal neighborhood. The WDT identifies the original ROOT and LOD pairs. The new manifest also authenticates CASC content keys and sizes and supplies verified LiquidObject layouts for newly sampled selectors. Additional neighbor pairs were used separately to test missing context. [Corpus files and reproduction commands](forever-liquid-corpus-reproduction.md)
+
+### Depth and visibility
+
+Rebuilding PBR MH2O depth from authored geometry reproduces all 188,568 discovery samples and all 211,146 held-out samples referenced by an active cell. Of 49,836 unreferenced held-out samples, 63 differ, all where the archived byte is zero. Another 18 unreferenced samples are nonzero in the archive. The candidate reports the distinction and continues computing the same physical gap at unreferenced vertices. All 36 wet held-out MLLD payloads and 2,567 MH2O attribute records match after regenerating depth. The 28 discovery PBR MLLD payloads also match with regenerated inputs. Legacy magma remains covered by the existing archival comparison.
+
+Azeroth 34,37 in the neighbor supplement supplies a second MLLD framing control. It has encoding 3, an 8,590-byte RLE depth stream, 2,048 bytes of raw visibility and two zero pad bytes. All 6,537 active cells agree with decoded visibility. Its visibility would take 2,544 bytes after RLE, so the reference selects raw visibility when shorter and reproduces the authenticated payload byte for byte. Exact-length ties and other header flags still need stock evidence.
+
+### MASD shore seeds and dense extension
+
+The held-out zero-seed and nonzero wet-sign rules matched all 609,704 and 597,860 testable samples respectively. The distance and direction encodings reproduce all 609,840 held-out vector pairs once the selected seed is known. Seed propagation remains underdetermined. In the 35 held-out seeded tiles, 629 seed pairs win in both directions at different pixels where both seeds are exactly nearest. This rules out a fixed global ranking of seeds for ties. The stock chooses a strictly farther seed at 6,338 held-out pixels. On 32,39 the farthest observed excess was 3.3324 raster cells. This also rules out interpreting every residual as a half-precision representation tie.
+
+| Propagation candidate | Discovery PBR distances / directions out of 435,600 | Holdout distances / directions out of 609,840 |
+| --- | ---: | ---: |
+| Exact Euclidean nearest, x/y ascending | 435,481 / 428,845 | 609,520 / 601,855 |
+| Jump flooding with retained binary16 incumbent distance and a final stride-one pass | 435,499 / 430,103 | 609,371 / 603,469 |
+
+Sweeps tested pass schedules, stencil shapes, coordinate visitation, tie order, edge clamping and in-place propagation. The retained-incumbent hypothesis trades better held-out direction agreement for worse distance agreement. Whole-window nearest search scored by rounded binary16 distance performs worse. The sidecar keeps the exact Euclidean baseline and reports the alternative for comparison. Different window inputs must remain explicit.
+
+For dense heights, selecting x ascending and y descending among equally near active cells reduces the discovery residual from 183 to 119, with no new discovery failures. On the frozen holdout it improves 8,144 mismatches to 8,001 of 449,245 outside-active samples. Adding seven authenticated neighboring pairs reduces the same 41-tile comparison to 3,171. For three now-complete windows, the residuals fall from 2,800 to 1 on 35,38, 921 to 3 on 36,38, and 1,096 to 1 on 37,38. Those remaining samples all have tied nearest sources. The diagnostic identifies where an unknown apron owner could provide an equal or closer source. This supplies an uncertainty bound, and the measured reductions verify the effect for the newly supplied neighbors.
+
+The six discovery depth mismatches occur at exact binary16 midpoints and reduce to four physical ROOT cells. The holdout adds nine exact midpoint differences and four near-midpoint differences. Native rounding sometimes chooses the higher word and sometimes the lower word. Recombining the stored ROOT base and relative samples in binary64 corrects none of the 19. Allowing the range of source heights that could have rounded to each stored binary32 MCVT offset admits all 19 archived depth words. That makes earlier precision loss a viable explanation. It cannot reconstruct the original input heights or establish the offline authoring order. Generated words continue to use nearest-even rounding from the stored heights.
+
+### MALP subdivision and edge factors
+
+For a rectangle of width `w` and height `h` in grid cells, its candidate base edge level is `7 − v₂(gcd(w,h))`. Here `v₂` is the power of two dividing the two lengths. Connect opposite edges on the same physical line when their intervals have positive overlap. Assign the maximum base level across the connected edge group. Corners take the maximum level of all incident edges, including pass-through edges at T-junctions.
+
+Every completely observed original edge and corner agrees (653 edges and 634 corners). With five authenticated neighbors, all 676 original edge slots and all 676 corner slots agree. The independent holdout reproduces all 903 edges and 859 corners with complete context. Incomplete context yields lower bounds. No sampled lower bound overestimates the corresponding stock level. The authored candidate reports those bounds without emitting MALP bytes.
+
+Subdivisions remain unresolved. The independent partition reproduces 22 of 28 discovery layouts and 26 of 36 holdout layouts. Five original misses and four held-out misses cannot be produced by recursively cutting complete axis-aligned rows or columns, even with arbitrary cut positions. Rearranging the cut order cannot recover those cases. A largest-exclusive-rectangle heuristic solves none of the missed whole layouts. All original and held-out MALP patches still agree with first-active masks, exclusive coverage and observed height bounds. A native generator needs non-slicing partitions, record ordering, and the verified edge and corner rules applied to their full neighborhood.
+
+### Stock terrain versus liquids
+
+For the independent holdout the shared-datum disagreements from LOD 0 through 3 are 19,299, 11,159, 5,947 and 628. Of these, 19,241, 11,115, 5,914 and 607 still put the two ground heights strictly on opposite sides of the highest authored water-corner bounds. Five authored water centers on 37,40 have a verified ROOT hole and no covering terrain face at any LOD. The paired file facts show that native terrain can disagree with ROOT under authored water. The choice of surface, depth, and clipping data remains a client verification target. [Stock walk-through and Windows static-analysis setup](forever-liquid-client-verification.md)
+
+## Controlled authored edit
+
+`--edits` implies `--authored`. Save the JSON below as `C:/NoggitLab/shoreline-center.json` and generate stock and edited sidecars into previously unused paths.
+
+```json
+{
+  "formatVersion": 1,
+  "terrain": [{"tile": [31, 26], "x": 29, "y": 45, "height": 0.25}]
+}
+```
+
+```powershell
+python -B tools/inspect_forever_liquid.py generate --assets C:/NoggitLab/Liquid71037 --tile '31,26' --authored --output C:/NoggitLab/shoreline-stock.json
+python -B tools/inspect_forever_liquid.py generate --assets C:/NoggitLab/Liquid71037 --edits C:/NoggitLab/shoreline-center.json --output C:/NoggitLab/shoreline-edited.json
+```
+
+The coordinate grid uses integer half-cells from 0 to 256. Even/even identifies a cell corner and odd/odd identifies its center. A shared corner is applied to every owning MCNK and ADT in the authenticated inputs. For a border edit the WDT identifies any mandatory adjacent tile. To inspect how a changed apron affects an otherwise unedited tile, name that tile explicitly with `--tile`. The optional `liquids` list addresses layers by zero-based ROOT record index and allows an explicit integer `mask` and either `height_delta` or a full row-major `heights` list. Terrain edits leave authored masks fixed.
+
+In stock 31,26 the flat ocean cell `(14,22)` has a 0-yard surface, a highest terrain corner near −0.581871, and a center near −2.704412. Raising only its center to 0.25 changes that cell from positive depth to a zero-depth shore seed. Its predicted MASD distance and direction words become zero. The reference shows 252 to 253 total seeds and 5,533 visible MLLD cells in both runs. The candidate MLLD bytes, MH2O attributes, MH2O vertex depth and MALP geometry stay equal between the two sidecars. This exercises the center's contribution to the reference without altering water authoring or publishing client files. The synthetic suite independently covers the reverse edit, fully submerged changes, sloped and layered water, and a shared ADT border.
+
 ## Verification before native writes
 
-1. Add held-out map areas and controls for the vertex-depth thresholds, mixed liquid types, tightly overlapping layers, and fine terrain below a sloped surface. Resolve the remaining MASD cases with per-cell and per-neighbor comparisons, including the six depth midpoint records.
-2. Derive native MALP edge factors and complex subdivisions. Test internal boundaries and cardinal and diagonal neighbors with the same authored edit. Check patch bounds, complete coverage, liquid mesh and terrain LOD interactions.
-3. Use synthetic controlled shoreline, underwater and cross-boundary edits to verify every dependent quantity before attempting asset output. Retain the verified native terrain and skirt checks and reject incomplete neighborhoods.
-4. Validate a narrowly scoped native output on stock and held-out assets, then verify distinct terrain LODs, depth, culling and continuity in client 1.60.1.71037. Keep deployment separate from the read-only reference.
-
-An exact 71037 executable and REA/Ghidra were unavailable in this workspace. These results are from authenticated file decoding and comparing proposed calculations with original payloads. Native client interpretation and edited water behavior remain separate verification steps.
+1. Complete the source neighborhoods for the remaining dense-height and seed-propagation witnesses. Test native distance ordering, half-precision write stages, and more near-threshold depth controls. Retain mismatches that are compatible with lost input precision for comparison with client or authoring evidence.
+2. Establish a native, non-slicing MALP decomposition and deterministic record order. Validate empty and layered boundaries, long connections, and the edge and corner rules with complete neighboring coverage.
+3. Use one flat, fully authenticated shoreline or underwater control for the first isolated native export. Check all affected MH2O, MLLD, MASD and MALP fields, seams and four terrain LODs against a predeclared expectation. Begin with the center-only case above to constrain the changed fields. Keep terrain, water and object validation enabled and stage the entire dependency group before any project write.
+4. Verify the corresponding stock and experimental tiles in an isolated 71037 client at near and distant detail levels. Confirm shoreline, fog/depth shading, culling and continuity with separate clips. A passing decoded file comparison alone is insufficient for enabling native liquid writes.
 
 ## Regression commands
 
 ```powershell
-cmake -S tests -B build-forever-phase2-tests '-DNOGGIT_FOREVER_LIQUID_REFERENCE_DIR=C:/NoggitLab/Liquid71037'
-ctest --test-dir build-forever-phase2-tests -C Release -R forever_liquid_reference --output-on-failure
+cmake -S tests -B build-forever-phase2-tests '-DNOGGIT_FOREVER_LIQUID_REFERENCE_DIR=C:/NoggitLab/Liquid71037' '-DNOGGIT_FOREVER_LIQUID_HOLDOUT_DIR=C:/NoggitLab/LiquidHoldout71037'
+ctest --test-dir build-forever-phase2-tests -C Release -R 'forever_liquid_(reference|holdout)' --output-on-failure
 ```
 
-The ordinary test exercises synthetic wire formats, coordinate alignment, candidate labeling, and read-only file handling. The optional corpus test verifies the original assets, runs the full report including terrain coverage, and pins exact match and mismatch counts. Both full Linux suites passed with the authenticated fixtures enabled, 44 portable tests and 54 Qt 5.15.2/OpenGL tests. Generating the 31,26 and 32,26 sidecars also produced 528 matching depth words across the shared apron.
+The ordinary test exercises synthetic wire formats, authored edits, coordinate alignment, candidate labeling, and read-only file handling. The optional discovery test verifies the original assets and runs the full report including terrain coverage. The holdout test authenticates the independent set and checks its geometry and depth counts. With both corpora enabled, Linux passed 45 portable tests and 55 Qt 5.15.2/OpenGL tests. See the [Phase 2 guide](forever-phase2.md#verified-windows-dry-terrain-baseline) for the separately verified Windows dry-terrain baseline.

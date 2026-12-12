@@ -2,13 +2,14 @@
 """Audit Forever MALP records and generate experimental patch geometry."""
 
 from itertools import combinations, product
-from math import isfinite
+from math import gcd, isfinite
 from struct import Struct
 
 
 _MALP = Struct("<4BHHIIffII")
 _TESSELLATION = Struct("<II")
 _TILE_SIDE = 128
+_EDGE_DIRECTIONS = ((0, -1), (1, 0), (0, 1), (-1, 0))
 
 
 def _first_layers(tile):
@@ -144,10 +145,14 @@ def _audit(cells, patches):
     }
 
 
-def _edges(patch):
-    x0, y0, x1, y1 = _rectangle(patch)
+def _rectangle_edges(rectangle):
+    x0, y0, x1, y1 = rectangle
     # N, E, S, W in the wire order. Each edge is a line and interval.
     return (y0, x0, x1), (x1, y0, y1), (y1, x0, x1), (x0, y0, y1)
+
+
+def _edges(patch):
+    return _rectangle_edges(_rectangle(patch))
 
 
 def _edge_records(patches, direction):
@@ -180,11 +185,140 @@ def _internal_edge_tessellation(tile):
     return {"compared": compared, "matched": matched, "differences": differing}
 
 
-def _patch_corners(patch):
+def _rectangle_corners(rectangle):
     # Physical corners are NW, NE, SE, SW. Across all 24 permutations of
     # the wire slots below, only this one matches every stock tile joint.
-    x0, y0, x1, y1 = _rectangle(patch)
+    x0, y0, x1, y1 = rectangle
     return (x0, y0, 7), (x1, y0, 4), (x1, y1, 5), (x0, y1, 6)
+
+
+def _patch_corners(patch):
+    return _rectangle_corners(_rectangle(patch))
+
+
+def infer_tessellation(rectangles_by_tile):
+    """Infer edge and corner levels from rectangles, with no archived level inputs.
+
+    An explicit empty sequence denotes known empty context. Omitted tiles
+    leave boundary levels as lower bounds. Geometry itself is an input to
+    this model and need not be the original native subdivision.
+    """
+    lines, records = {}, {}
+    edges, parents = [], []
+    for (tx, ty), rectangles in rectangles_by_tile.items():
+        origin = tx * _TILE_SIDE, ty * _TILE_SIDE
+        local = records[tx, ty] = []
+        for rectangle in rectangles:
+            x0, y0, x1, y1 = rectangle
+            if not (0 <= x0 < x1 <= _TILE_SIDE and 0 <= y0 < y1 <= _TILE_SIDE):
+                raise ValueError("Invalid rectangle for MALP tessellation inference.")
+            # The common power-of-two divisor of both side lengths sets
+            # the rectangle's coarsest grid. Translate it to the 0–7 slot.
+            side_divisor = gcd(x1 - x0, y1 - y0)
+            base = 8 - (side_divisor & -side_divisor).bit_length()
+            local.append((rectangle, len(edges)))
+            for direction, (line, lower, upper) in enumerate(_rectangle_edges(rectangle)):
+                axis = direction % 2
+                dx, dy = _EDGE_DIRECTIONS[direction]
+                boundary = _TILE_SIDE if direction in (1, 2) else 0
+                unknown = line == boundary and (tx + dx, ty + dy) not in rectangles_by_tile
+                key = axis, origin[1 - axis] + line
+                index = len(edges)
+                lines.setdefault(key, []).append((origin[axis] + lower, origin[axis] + upper, direction, index))
+                edges.append((base, unknown))
+                parents.append(index)
+
+    def group(index):
+        while index != parents[index]:
+            parents[index] = parents[parents[index]]
+            index = parents[index]
+        return index
+
+    for segments in lines.values():
+        for (lo, hi, side, a), (other_lo, other_hi, other_side, b) in combinations(segments, 2):
+            if (side + 2) % 4 == other_side and max(lo, other_lo) < min(hi, other_hi):
+                parents[group(a)] = group(b)
+
+    levels, open_groups = {}, set()
+    for index, (base, unknown) in enumerate(edges):
+        component = group(index)
+        levels[component] = max(levels.get(component, 0), base)
+        if unknown:
+            open_groups.add(component)
+
+    result = {}
+    for (tx, ty), rectangles in records.items():
+        local = result[tx, ty] = []
+        for rectangle, first_edge in rectangles:
+            groups = tuple(group(index) for index in range(first_edge, first_edge + 4))
+            predicted = [levels[component] for component in groups] + [0] * 4
+            complete = [component not in open_groups for component in groups] + [False] * 4
+            for x, y, slot in _rectangle_corners(rectangle):
+                world = tx * _TILE_SIDE + x, ty * _TILE_SIDE + y
+                incident = {group(edge) for axis in range(2) for lower, upper, _, edge in lines[(axis, world[1 - axis])]
+                            if lower <= world[axis] <= upper}
+                predicted[slot] = max(levels[component] for component in incident)
+                offset_x = (0, -1) if x == 0 else (0, 1) if x == _TILE_SIDE else (0,)
+                offset_y = (0, -1) if y == 0 else (0, 1) if y == _TILE_SIDE else (0,)
+                known_tiles = all((tx + dx, ty + dy) in rectangles_by_tile for dx, dy in product(offset_x, offset_y))
+                complete[slot] = known_tiles and not (incident & open_groups)
+            local.append({"levels": tuple(predicted), "complete": tuple(complete)})
+    return result
+
+
+def _inferred_tessellation_audit(tile, neighbors):
+    location = tile.x, tile.y
+    sources = {(tile.x + dx, tile.y + dy): neighbors[tile.x + dx, tile.y + dy]
+               for dx, dy in product((-1, 0, 1), repeat=2) if (tile.x + dx, tile.y + dy) in neighbors}
+    sources[location] = tile
+    rectangles = {key: tuple(map(_rectangle, source.patches)) for key, source in sources.items()}
+    inferred = infer_tessellation(rectangles)[location]
+    counters = {name: {"compared": 0, "matched": 0, "complete_context": 0, "complete_matches": 0,
+                       "exceeds_native": 0, "differences": []}
+                for name in ("edges", "corners")}
+    for index, (patch, computed) in enumerate(zip(tile.patches, inferred)):
+        stored = _TESSELLATION.pack(patch.field8, patch.field12)
+        for slot, (expected, level, complete) in enumerate(zip(stored, computed["levels"], computed["complete"])):
+            counter = counters["edges" if slot < 4 else "corners"]
+            counter["compared"] += 1
+            counter["matched"] += expected == level
+            counter["complete_context"] += complete
+            counter["complete_matches"] += complete and expected == level
+            counter["exceeds_native"] += level > expected
+            if expected != level:
+                counter["differences"].append({"record": index, "slot": slot, "stored": expected,
+                                               "inferred_lower_bound": level, "complete_context": complete})
+    return counters
+
+
+def _is_slicing_partition(boxes):
+    """Can any hierarchy of full horizontal or vertical cuts form these boxes?"""
+    if len(boxes) < 2:
+        return True
+    for axis in range(2):
+        ordered = sorted(boxes, key=lambda box: box[axis])
+        upper = ordered[0][axis + 2]
+        for index, box in enumerate(ordered[1:], 1):
+            if box[axis] >= upper:
+                # Both subsets of a slicing layout must also be slicing, so
+                # any valid full cut suffices to decide the property.
+                return _is_slicing_partition(ordered[:index]) and _is_slicing_partition(ordered[index:])
+            upper = max(upper, box[axis + 2])
+    return False
+
+
+def _subdivision_audit(patches):
+    boxes = [_rectangle(patch) for patch in patches]
+    unobstructed = []
+    for i, j in combinations(range(len(patches)), 2):
+        if _key(patches[i]) != _key(patches[j]):
+            continue
+        a, b = boxes[i], boxes[j]
+        hull = (min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3]))
+        if all(k in (i, j) or not _overlap(hull, box) for k, box in enumerate(boxes)):
+            unobstructed.append((i, j))
+    return {"native_slicing_partition": _is_slicing_partition(boxes) if boxes else None,
+            "unobstructed_same_identity_pair_merges": unobstructed}
 
 
 def _corner_records(tile):
@@ -253,7 +387,7 @@ def _corner_maxima(tile, neighbors):
 def _seam_tessellation(tile, neighbors):
     compared = matched = same_liquid = same_liquid_matches = 0
     differing = []
-    for direction, (dx, dy) in enumerate(((0, -1), (1, 0), (0, 1), (-1, 0))):
+    for direction, (dx, dy) in enumerate(_EDGE_DIRECTIONS):
         neighbor = neighbors.get((tile.x + dx, tile.y + dy))
         if neighbor is None:
             continue
@@ -284,6 +418,11 @@ def _candidate(cells):
             for key, bounds, points in _candidate_groups(cells)]
 
 
+def candidate_geometry(cell_layers):
+    """Generate geometry solely from a first-active authored liquid map."""
+    return _candidate({point: layers[0] for point, layers in cell_layers.items() if layers})
+
+
 def _representation(tile, cells):
     if tile.legacy_mesh:
         return "mixed_unverified" if tile.patches else "legacy_liquid_mesh"
@@ -301,6 +440,8 @@ def analyze(tile, neighbors):
     geometry = sorted((record["liquid"], record["rectangle"]) for record in candidate)
     return {**stock, "representation": representation, "candidate_records": len(candidate),
             "candidate_exact_geometry": geometry == expected if tile.patches and not tile.legacy_mesh else None,
+            "subdivision": _subdivision_audit(tile.patches),
+            "inferred_tessellation": _inferred_tessellation_audit(tile, neighbors),
             "seam_tessellation": _seam_tessellation(tile, neighbors)}
 
 
@@ -327,3 +468,26 @@ def generate(tile, neighbors):
                           "within_reference_record_budget": len(candidate) <= 256,
                           "unverified": ("native subdivision", "native record order", "native tessellation")},
             "seam_tessellation": _seam_tessellation(tile, neighbors)}
+
+
+def generate_authored(tile, neighbors, *, pbr):
+    """Generate purely authored patch sidecars without reading stock patches."""
+    candidate = []
+    if pbr:
+        local = tile.x, tile.y
+        candidate = candidate_geometry(tile.cells)
+        rectangles = {location: tuple(record["rectangle"] for record in candidate_geometry(peer.cells))
+                      for location, peer in neighbors.items() if location != local}
+        rectangles[local] = tuple(record["rectangle"] for record in candidate)
+        tessellation = infer_tessellation(rectangles)[local]
+        for record, inferred in zip(candidate, tessellation):
+            levels, complete = inferred["levels"], inferred["complete"]
+            record["tessellation"] = tuple(level if known or level == 7 else None
+                                           for level, known in zip(levels, complete))
+            record["tessellation_lower_bounds"] = levels
+            record["tessellation_context_complete"] = complete
+    representation = "pbr_candidate" if pbr else "unsupported_liquid_profile" if tile.cells else "dry"
+    return {"representation": representation,
+            "candidate": {"records": candidate, "native_binary_available": False,
+                          "within_reference_record_budget": len(candidate) <= 256,
+                          "unverified": ("native subdivision", "native record order", "omitted neighbor geometry")}}

@@ -44,6 +44,11 @@ class MasdSample(NamedTuple):
     surface: float
 
 
+class TerrainEncoding(NamedTuple):
+    base: float
+    offsets: bytes
+
+
 class Patch(NamedTuple):
     x0: int
     y0: int
@@ -93,6 +98,7 @@ class Tile:
     depth: bytes
     visibility: bytes
     mlhd: tuple
+    terrain_encoding: tuple[TerrainEncoding, ...] | None = None
 
     def terrain_cell(self, x, y):
         """Four absolute corner heights and the center, from this cell's MCNK."""
@@ -144,8 +150,9 @@ def float32(value):
     return unpack("<f", pack("<f", value))[0]
 
 
-def decode_terrain(chunks):
+def decode_terrain(chunks, *, include_encoding=False):
     grid = {}
+    encodings = {}
     for tag, data in chunks:
         if tag != "MCNK":
             continue
@@ -164,9 +171,14 @@ def decode_terrain(chunks):
             grid[x, y] = tuple(float32(base + offset) for offset in relative)
         except OverflowError as error:
             raise FormatError("ROOT MCNK absolute height overflows binary32") from error
+        if include_encoding:
+            encodings[x, y] = TerrainEncoding(base, samples)
     if len(grid) != 256:
         raise FormatError("ROOT requires all 256 MCNKs")
-    return tuple(grid[x, y] for y in range(16) for x in range(16))
+    terrain = tuple(grid[x, y] for y in range(16) for x in range(16))
+    if include_encoding:
+        return terrain, tuple(encodings[x, y] for y in range(16) for x in range(16))
+    return terrain
 
 
 def decode_mh2o(data, liquid_formats=None):
@@ -223,7 +235,7 @@ def decode_mh2o(data, liquid_formats=None):
         if start == end or (size is not None and start + size != end):
             raise FormatError("overlapping or unrecognized MH2O data")
 
-    layers, cells = [], defaultdict(list)
+    layers = []
     for chunk, fields, layout, size, mask in records:
         type_id, selector, minimum, maximum, x, y, w, h, _, vertices = fields
         heights = None
@@ -239,19 +251,27 @@ def decode_mh2o(data, liquid_formats=None):
         elif minimum == maximum:
             heights = (minimum,) * size
         layers.append(Layer(*chunk, type_id, selector, layout, x, y, w, h, minimum, maximum, mask, heights, depth))
-        for row in range(h):
-            for col in range(w):
-                if not mask & (1 << (row * w + col)):
+    return tuple(layers), assemble_cells(layers), attributes
+
+
+def assemble_cells(layers):
+    """Project authored layers into active cells in their original record order."""
+    cells = defaultdict(list)
+    for layer in layers:
+        stride = layer.width + 1
+        for row in range(layer.height):
+            for col in range(layer.width):
+                if not layer.mask & (1 << (row * layer.width + col)):
                     continue
-                start = row * (w + 1) + col
-                corners = start, start + 1, start + w + 1, start + w + 2
+                start = row * stride + col
+                corners = start, start + 1, start + stride, start + stride + 1
                 cell = CellLayer(
-                    type_id, selector,
-                    tuple(heights[i] for i in corners) if heights is not None else None,
-                    tuple(depth[i] for i in corners) if depth is not None else None,
+                    layer.type_id, layer.selector,
+                    tuple(layer.heights[i] for i in corners) if layer.heights is not None else None,
+                    tuple(layer.depths[i] for i in corners) if layer.depths is not None else None,
                 )
-                cells[chunk[0] * 8 + x + col, chunk[1] * 8 + y + row].append(cell)
-    return tuple(layers), {cell: tuple(values) for cell, values in cells.items()}, attributes
+                cells[layer.chunk_x * 8 + layer.x + col, layer.chunk_y * 8 + layer.y + row].append(cell)
+    return {cell: tuple(values) for cell, values in cells.items()}
 
 
 def expand_mlld(data, size):
@@ -282,11 +302,17 @@ def decode_mlld(data):
         raise FormatError("truncated MLLD header")
     encoding, depth_size, visibility_size, reserved = unpack_from("<IHHI", data)
     end = 12 + depth_size + visibility_size
-    if encoding != 7 or reserved or len(data) != ((end + 3) & ~3) or any(data[end:]):
+    if encoding not in (3, 7) or reserved or len(data) != ((end + 3) & ~3) or any(data[end:]):
         raise FormatError("unsupported MLLD header, length, or padding")
     depth = expand_mlld(data[12:12 + depth_size], SIDE * SIDE)
-    visibility = expand_mlld(data[12 + depth_size:end], SIDE * SIDE // 8)
-    return depth, bytes((value >> bit) & 1 for value in visibility for bit in range(8))
+    bits = data[12 + depth_size:end]
+    if encoding == 3:
+        # Exact 71037 Azeroth 34,37 stores raw visibility with RLE depth.
+        if len(bits) != SIDE * SIDE // 8:
+            raise FormatError("incorrect size for raw MLLD visibility")
+    else:
+        bits = expand_mlld(bits, SIDE * SIDE // 8)
+    return depth, bytes((value >> bit) & 1 for value in bits for bit in range(8))
 
 
 def decode_tile(x, y, root_bytes, lod_bytes, liquid_formats=None):
@@ -317,5 +343,6 @@ def decode_tile(x, y, root_bytes, lod_bytes, liquid_formats=None):
             if not (0 <= p.x0 < p.x1 <= SIDE and 0 <= p.y0 < p.y1 <= SIDE and p.minimum <= p.maximum):
                 raise FormatError("invalid MALP bounds")
     depth, visibility = decode_mlld(lod.get("MLLD"))
-    return Tile(x, y, root_chunks, lod, decode_terrain(root), layers, cells, attributes, masd,
-                patches, legacy_mesh, depth, visibility, mlhd)
+    terrain, terrain_encoding = decode_terrain(root, include_encoding=True)
+    return Tile(x, y, root_chunks, lod, terrain, layers, cells, attributes, masd,
+                patches, legacy_mesh, depth, visibility, mlhd, terrain_encoding)

@@ -60,6 +60,11 @@ def _distance_words(side):
     return tuple(half_word(float32(sqrt(d2))) for d2 in range(2 * (side - 1) ** 2 + 1))
 
 
+@lru_cache(maxsize=8)
+def _roundtrip_squared_distances(side):
+    return tuple(unpack("<e", pack("<H", word))[0] ** 2 for word in _distance_words(side))
+
+
 def _row_profile(seeds, side):
     rows = [[] for _ in range(side)]
     for x, y in seeds:
@@ -165,34 +170,113 @@ def vector_sweep(seeds, side=SIDE):
     return coordinates
 
 
-def jump_flood(seeds, side=SIDE):
-    """Approximate Euclidean labels using synchronous power-of-two passes."""
+def _halved_steps(initial):
+    steps = []
+    while initial:
+        steps.append(initial)
+        initial //= 2
+    return tuple(steps)
+
+
+def jump_flood(seeds, side=SIDE, *, steps=None, score="squared", ties="x_then_y",
+               edge="skip", last_neighbors="all"):
+    """Experimental synchronous propagation with explicit stencil and tie rules."""
     seeds = tuple(seeds)
     _row_profile(seeds, side)
+    if steps is None:
+        steps = _halved_steps(1 << max(0, (side - 1).bit_length() - 1))
+    else:
+        steps = tuple(steps)
+    if not steps or any(not isinstance(step, int) or not 0 < step <= side for step in steps):
+        raise ValueError("invalid jump-flood steps")
+    if (score not in {"squared", "binary16_distance", "rounded_incumbent"}
+            or ties not in {"x_then_y", "y_then_x", "first", "last"}):
+        raise ValueError("invalid jump-flood distance or tie rule")
+    if edge not in {"skip", "clamp"} or last_neighbors not in {"all", "cross", "horizontal", "vertical"}:
+        raise ValueError("invalid jump-flood window or stencil")
     ids = [-1] * (side * side)
     for x, y in seeds:
-        ids[y * side + x] = x * side + y  # Integer IDs implement x-then-y ties.
-    jump = 1 << max(0, (side - 1).bit_length() - 1)
-    while jump:
+        ids[y * side + x] = x * side + y
+    if not seeds:
+        return [None] * (side * side)
+    words = _distance_words(side) if score == "binary16_distance" else None
+    incumbents = _roundtrip_squared_distances(side) if score == "rounded_incumbent" else None
+
+    def window(axis, jump):
+        if edge == "clamp":
+            return tuple(min(side - 1, max(0, axis + delta)) for delta in (-jump, 0, jump))
+        return tuple(value for value in (axis - jump, axis, axis + jump) if 0 <= value < side)
+
+    for stage, jump in enumerate(steps):
         prior, ids = ids, ids.copy()
+        neighbors = last_neighbors if stage + 1 == len(steps) else "all"
+        x_limits = [window(x, jump) if neighbors != "vertical" else (x,) for x in range(side)]
         for y in range(side):
-            rows = [ny * side for ny in (y - jump, y, y + jump) if 0 <= ny < side]
-            for x in range(side):
+            rows = window(y, jump) if neighbors != "horizontal" else (y,)
+            for x, columns in enumerate(x_limits):
                 at = y * side + x
-                best, distance = -1, 2 * side ** 2
-                columns = [nx for nx in (x - jump, x, x + jump) if 0 <= nx < side]
-                for row in rows:
+                best, distance, best_order = -1, float("inf"), 0
+                if incumbents is not None and prior[at] >= 0:
+                    best = prior[at]
+                    sx, sy = divmod(best, side)
+                    distance = incumbents[(sx - x) ** 2 + (sy - y) ** 2]
+                for ny in rows:
+                    row = ny * side
                     for column in columns:
+                        if neighbors == "cross" and ny != y and column != x:
+                            continue
                         source = prior[row + column]
                         if source < 0:
                             continue
                         sx, sy = divmod(source, side)
                         d2 = (sx - x) ** 2 + (sy - y) ** 2
-                        if d2 < distance or (d2 == distance and source < best):
-                            best, distance = source, d2
+                        candidate = d2 if words is None else words[d2]
+                        order = sy * side + sx if ties == "y_then_x" else source
+                        preferred = ties == "last" or (ties != "first" and order < best_order)
+                        if candidate < distance or (candidate == distance and preferred):
+                            best, distance, best_order = source, candidate, order
                 ids[at] = best
-        jump //= 2
     return [None if source < 0 else divmod(source, side) for source in ids]
+
+
+def seed_order_conflicts(seeds, native, nearest, side=SIDE):
+    """Find direct contradictions to a fixed seed priority at exact ties."""
+    if len(native) != side ** 2 or len(nearest) != side ** 2:
+        raise ValueError("invalid raster size for a seed-order comparison")
+    rows = tuple((y, set(xs)) for y, xs in _row_profile(seeds, side))
+    seen, conflicts = {}, set()
+    samples_with_ties, examples = 0, []
+    for i, (chosen, exact) in enumerate(zip(native, nearest)):
+        if chosen is None or exact is None:
+            continue
+        x, y = i % side, i // side
+        minimum = (exact[0] - x) ** 2 + (exact[1] - y) ** 2
+        if (chosen[0] - x) ** 2 + (chosen[1] - y) ** 2 != minimum:
+            continue
+        sample_has_tie = False
+        for sy, xs in rows:
+            horizontal = minimum - (sy - y) ** 2
+            if horizontal < 0:
+                continue
+            offset = isqrt(horizontal)
+            if offset * offset != horizontal:
+                continue
+            for sx in (x - offset, x + offset) if offset else (x,):
+                alternate = sx, sy
+                if sx not in xs or alternate == chosen:
+                    continue
+                sample_has_tie = True
+                previous = seen.get((alternate, chosen))
+                pair = tuple(sorted((chosen, alternate)))
+                if previous is not None and pair not in conflicts:
+                    conflicts.add(pair)
+                    if len(examples) < 8:
+                        examples.append({"first_raster": previous, "first_choice": alternate,
+                                         "second_raster": (x, y), "second_choice": chosen})
+                seen.setdefault((chosen, alternate), (x, y))
+        samples_with_ties += sample_has_tie
+    return {"native_exact_tie_samples": samples_with_ties, "contradictory_seed_pairs": len(conflicts),
+            "first_conflicts": examples}
 
 
 def _recover_stock(sample, x, y):
@@ -216,7 +300,10 @@ def _encode_vector(source, x, y, signed_wet):
 def _comparison(samples, labels, known_sources):
     result = dict(compared=0, distance_matches=0, signed_distance_matches=0,
                   direction_matches=0, selected_seed_matches=0, equal_distance_other_seed=0,
-                  closer_than_native=0, farther_than_native=0, first_differences=[])
+                  closer_than_native=0, farther_than_native=0,
+                  largest_native_distance_excess_cells=0.0,
+                  largest_candidate_distance_excess_cells=0.0,
+                  first_differences=[])
     for i, (sample, label, native) in enumerate(zip(samples, labels, known_sources)):
         if label is None:
             continue
@@ -237,6 +324,10 @@ def _comparison(samples, labels, known_sources):
             result["equal_distance_other_seed"] += label != native and proposed == original
             result["closer_than_native"] += proposed < original
             result["farther_than_native"] += proposed > original
+            if proposed != original:
+                difference = sqrt(original) - sqrt(proposed)
+                result["largest_native_distance_excess_cells"] = max(result["largest_native_distance_excess_cells"], difference)
+                result["largest_candidate_distance_excess_cells"] = max(result["largest_candidate_distance_excess_cells"], -difference)
         if (not distance_matches or not direction_matches) and len(result["first_differences"]) < 8:
             result["first_differences"].append({"raster": [x, y], "native_seed": native,
                 "candidate_seed": label, "native_words": [half_word(distance), half_word(direction)],
@@ -244,11 +335,13 @@ def _comparison(samples, labels, known_sources):
     return result
 
 
-def generate(tile, neighbors):
-    """Return scratch-only candidate planes derived without using archived MASD values."""
+def generate(tile, neighbors, *, pbr=None):
+    """Return scratch-only planes; explicit PBR permits a purely authored input."""
     wet_signs, seeds = _derived_window(tile, neighbors)
     layout = getattr(tile, "lod_chunks", None)
-    if layout is not None and "MALP" not in layout and (tile.cells or {"MLLN", "MLLI", "MLLV"} & layout.keys()):
+    unsupported_stock = (layout is not None and "MALP" not in layout
+                         and (tile.cells or {"MLLN", "MLLI", "MLLV"} & layout.keys()))
+    if pbr is False or (pbr is None and unsupported_stock):
         return {"status": "unsupported_layout", "size": [SIDE, SIDE], "apron": APRON, "seed_count": len(seeds),
                 "unknown_source_cells": wet_signs.count(None), "distance_words": [], "direction_words": [],
                 "complete_source_window": None not in wet_signs}
@@ -330,6 +423,14 @@ def analyze(tile, neighbors):
         "encoded_distance_x_then_y": _rounded_nearest(seeds, nearest),
         "vector_sweep_x_then_y": vector_sweep(seeds),
         "jump_flood_x_then_y": jump_flood(seeds),
+        "jump_flood_tile_halves": jump_flood(seeds, steps=_halved_steps(SIDE // 2)),
+        "jump_flood_binary16_score": jump_flood(seeds, score="binary16_distance"),
+        # This schedule scored best among the variants tested on the
+        # discovery corpus. It stays a benchmark, separate from generation.
+        "jump_flood_horizontal_correction": jump_flood(
+            seeds, steps=(*_halved_steps(128), 2), last_neighbors="horizontal"),
+        "jump_flood_rounded_incumbent": jump_flood(
+            seeds, steps=(*_halved_steps(128), 1), score="rounded_incumbent"),
     }
     # These tests isolate propagation from seed classification. Generation
     # never takes seeds from the native raster it is intended to reproduce.
@@ -337,6 +438,7 @@ def analyze(tile, neighbors):
             "unknown_source_cells": wet_signs.count(None), "seed_classification": classification,
             "candidate_seed_predicates_on_known_active_cells": seed_predicates,
             "native_seed_encoding": _comparison(tile.masd, native_sources, native_sources),
+            "native_exact_tie_order": seed_order_conflicts(seeds, native_sources, nearest),
             "native_full_wet_saturation": full_wet_saturation,
             "recognized_saturation_samples": SIDE * SIDE if full_wet_saturation else 0,
             "unresolved_native_labels": 0 if full_wet_saturation else native_sources.count(None),

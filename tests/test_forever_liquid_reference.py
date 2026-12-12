@@ -17,7 +17,8 @@ TOOLS = REPOSITORY / "tools"
 MANIFEST = REPOSITORY / "tests" / "fixtures" / "forever-liquid-reference-71037.json"
 CLI = TOOLS / "inspect_forever_liquid.py"
 sys.path.insert(0, str(TOOLS))
-from forever_liquid_reference import depth, patches, seams, shoreline, surfaces
+from forever_liquid_reference import coverage, depth, patches, seams, shoreline, surfaces
+from forever_liquid_reference.edits import apply_edits, generate_authored
 from forever_liquid_reference.formats import decode_tile, read_chunks
 
 
@@ -205,6 +206,25 @@ class WireAndDepthTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             depth.decode_mlld(encoded[:-1] + b"\x01")
 
+    def test_mlld_encoding_three_reads_raw_visibility(self):
+        cells = {(0, 0), (7, 0), (8, 1), (127, 127)}
+        expected_depth = b"\x0f" * SAMPLES
+        depth_stream = depth.encode_rle(expected_depth)
+
+        def packet(bits):
+            result = struct.pack("<I2HI", 3, len(depth_stream), len(bits), 0) + depth_stream + bits
+            return result + bytes((-len(result)) % 4)
+
+        stock_depth, stock_visible = depth.decode_mlld(packet(mask_for(cells)))
+        self.assertEqual(stock_depth, expected_depth)
+        self.assertEqual({(i % SIDE, i // SIDE) for i, bit in enumerate(stock_visible) if bit}, cells)
+        with self.assertRaisesRegex(ValueError, "raw MLLD visibility"):
+            depth.decode_mlld(packet(mask_for(cells)[:-1]))
+
+        bytes_with_no_runs = bytes(range(256)) * 8
+        visible = bytes((byte >> bit) & 1 for byte in bytes_with_no_runs for bit in range(8))
+        self.assertEqual(depth.encode_mlld(expected_depth, visible), packet(bytes_with_no_runs))
+
     def test_truncated_chunk_and_mh2o_table_fail_closed(self):
         with self.assertRaises(ValueError):
             read_chunks(chunk("MLLD", b"short")[:-1])
@@ -250,6 +270,29 @@ class WireAndDepthTests(unittest.TestCase):
 
 
 class ShorelineTests(unittest.TestCase):
+    def test_native_tie_witness_rejects_fixed_seed_order(self):
+        seeds = {(0, 1), (2, 1)}
+        nearest = shoreline.nearest_seeds(seeds, side=4)
+        native = nearest.copy()
+        native[1] = (2, 1)
+        report = shoreline.seed_order_conflicts(seeds, native, nearest, side=4)
+        self.assertEqual(report["native_exact_tie_samples"], 4)
+        self.assertEqual(report["contradictory_seed_pairs"], 1)
+        self.assertEqual(report["first_conflicts"], [{
+            "first_raster": (1, 0), "first_choice": (2, 1),
+            "second_raster": (1, 1), "second_choice": (0, 1),
+        }])
+        self.assertEqual(shoreline.seed_order_conflicts(seeds, nearest, nearest, side=4)["contradictory_seed_pairs"], 0)
+
+    def test_jump_flood_explicit_variants_and_invalid_stencil(self):
+        seeds = {(1, 1)}
+        for score in ("squared", "binary16_distance", "rounded_incumbent"):
+            labels = shoreline.jump_flood(seeds, side=4, steps=(2, 1, 1), score=score,
+                                          ties="y_then_x", edge="clamp", last_neighbors="horizontal")
+            self.assertEqual(labels, [(1, 1)] * 16)
+        with self.assertRaises(ValueError):
+            shoreline.jump_flood(seeds, side=4, last_neighbors="invalid")
+
     def test_nearest_ties_and_candidate_algorithms(self):
         seeds = {(2, 0), (0, 2)}
         from_x = shoreline.nearest_seeds(seeds, side=4)
@@ -374,6 +417,18 @@ def run_cli(*arguments):
                           capture_output=True, text=True)
 
 
+class TerrainCoverageTests(unittest.TestCase):
+    def test_center_datum_disagreement_uses_conservative_corner_range(self):
+        points = [(0, 0), (4, 0), (0, 2), (4, 2)]
+        faces = [(0, 1, 2), (1, 3, 2)]
+        water = {(0, 0): (10, 9, 10, 10), (1, 0): (10, 9, 7, 12)}
+        report, _ = coverage._centers(faces, points, [11] * 4, water)
+        self.assertEqual(report["only_root_below_liquid"], 2)
+        self.assertEqual(report["opposite_sides_of_corner_height_range"], 1)
+        self.assertEqual(report["datum_disagreements_within_corner_height_range"], 1)
+        self.assertEqual(report["datum_disagreements_at_constant_height"], 1)
+
+
 class SurfaceAndSeamTests(unittest.TestCase):
     def test_candidate_seam_separates_unknown_and_disagreeing_words(self):
         west_depth, east_depth = [0] * (132 * 132), [0] * (132 * 132)
@@ -477,6 +532,228 @@ class CliTests(unittest.TestCase):
             self.assertRegex(refused.stderr.lower() + refused.stdout.lower(), r"sha-?256|hash|digest")
 
 
+def edit_spec(terrain=(), liquids=()):
+    return {"formatVersion": 1, "terrain": list(terrain), "liquids": list(liquids)}
+
+
+def terrain_edit(tile, x, y, height):
+    return {"tile": list(tile), "x": x, "y": y, "height": height}
+
+
+class AuthoredEditTests(unittest.TestCase):
+    def test_terrain_sculpt_and_explicit_mask_are_independent(self):
+        key = (1, 2)
+        source = decode_tile(*key, root_asset({(0, 0): [layer(WATER, {(0, 0), (1, 0)})]}), lod_asset())
+        sculpt = terrain_edit(key, 3, 1, 7.0)
+        raised = apply_edits({key: source}, edit_spec(terrain=[sculpt]))[key]
+        self.assertEqual(raised.terrain_cell(1, 0), (0.0, 0.0, 0.0, 0.0, 7.0))
+        self.assertEqual(set(raised.cells), {(0, 0), (1, 0)})
+        self.assertEqual(source.terrain_cell(1, 0), (0.0,) * 5)
+        self.assertEqual(source.layers[0].mask, 0b11)
+
+        liquid = {"tile": list(key), "layer": 0, "height_delta": 2.5, "mask": 0b10}
+        remasked = apply_edits({key: raised}, edit_spec(liquids=[liquid]))[key]
+        self.assertEqual(set(remasked.cells), {(1, 0)})
+        self.assertEqual(remasked.cells[(1, 0)][0].heights, (6.5,) * 4)
+        self.assertEqual(remasked.terrain_cell(1, 0), raised.terrain_cell(1, 0))
+        self.assertEqual(set(raised.cells), {(0, 0), (1, 0)})
+        self.assertEqual(raised.cells[(1, 0)][0].heights, (4.0,) * 4)
+
+    def test_shared_terrain_sample_updates_all_four_copies(self):
+        west, east = (31, 26), (32, 26)
+        tiles = {key: decode_tile(*key, root_asset(), lod_asset()) for key in (west, east)}
+        spec = edit_spec(terrain=[terrain_edit(west, 256, 16, -3.0)])
+        edited = apply_edits(tiles, spec, expected_tiles=set(tiles))
+        self.assertEqual(edited[west].terrain_cell(127, 7)[3], -3.0)
+        self.assertEqual(edited[west].terrain_cell(127, 8)[1], -3.0)
+        self.assertEqual(edited[east].terrain_cell(0, 7)[2], -3.0)
+        self.assertEqual(edited[east].terrain_cell(0, 8)[0], -3.0)
+        self.assertEqual(edited[west].terrain_cell(126, 8), (0.0,) * 5)
+        self.assertEqual(tiles[west].terrain_cell(127, 7), (0.0,) * 5)
+        self.assertEqual(tiles[east].terrain_cell(0, 8), (0.0,) * 5)
+        with self.assertRaises(ValueError):
+            apply_edits({west: tiles[west]}, spec, expected_tiles=set(tiles))
+        with self.assertRaises(ValueError):
+            apply_edits(tiles, edit_spec(terrain=[
+                terrain_edit(west, 256, 16, -3.0),
+                terrain_edit(east, 0, 16, 2.0),
+            ]))
+
+    def test_sloped_layer_replacement_preserves_authored_layer_order(self):
+        key = (1, 2)
+        source = decode_tile(*key, root_asset({(0, 0): [
+            layer(WATER, {(0, 0)}), layer(SECOND_WATER, {(0, 0)}, 9.0),
+        ]}), lod_asset())
+        slope = [4.0] * 81
+        for index, height in ((0, 2.0), (1, 3.0), (9, 4.0), (10, 5.0)):
+            slope[index] = height
+        edited = apply_edits({key: source}, edit_spec(liquids=[
+            {"tile": list(key), "layer": 0, "heights": slope},
+            {"tile": list(key), "layer": 1, "height_delta": -1.0},
+        ]))[key]
+        first, upper = edited.cells[(0, 0)]
+        self.assertEqual((first.type_id, first.selector), WATER)
+        self.assertEqual((upper.type_id, upper.selector), SECOND_WATER)
+        self.assertEqual(first.heights, (2.0, 3.0, 4.0, 5.0))
+        self.assertEqual(upper.heights, (8.0,) * 4)
+        self.assertEqual(source.cells[(0, 0)][0].heights, (4.0,) * 4)
+        self.assertEqual(source.cells[(0, 0)][1].heights, (9.0,) * 4)
+
+    def test_invalid_edits_refuse_out_of_range_or_nonfinite_values(self):
+        key = (1, 2)
+        source = decode_tile(*key, root_asset({(0, 0): [layer(WATER, {(0, 0)})]}), lod_asset())
+        for edit in (terrain_edit(key, 0, 1, 2.0), terrain_edit(key, 257, 1, 2.0), terrain_edit(key, 0, 0, math.inf)):
+            with self.subTest(edit=edit), self.assertRaises(ValueError):
+                apply_edits({key: source}, edit_spec(terrain=[edit]))
+        with self.assertRaises(ValueError):
+            apply_edits({key: source}, edit_spec(liquids=[{"tile": list(key), "layer": 0, "mask": 1 << 64}]))
+
+    def test_raising_and_lowering_the_shoreline_changes_seed_and_wet_depth(self):
+        key = (1, 2)
+        source = decode_tile(*key, root_asset({(0, 0): [layer(WATER, {(2, 3)})]}), lod_asset())
+        raised = apply_edits({key: source}, edit_spec(terrain=[terrain_edit(key, 5, 7, 5.0)]))[key]
+        settled = apply_edits({key: raised}, edit_spec(terrain=[terrain_edit(key, 5, 7, -2.0)]))[key]
+        up = generate_authored(raised, {})
+        down = generate_authored(settled, {})
+        sample = 5 * 132 + 4
+        self.assertEqual((up["shoreline"]["seed_count"], down["shoreline"]["seed_count"]), (1, 0))
+        self.assertEqual((up["shoreline"]["distance_words"][sample], up["shoreline"]["direction_words"][sample]),
+                         (0, 0))
+        self.assertIsNone(down["shoreline"]["distance_words"][sample])
+        self.assertEqual((up["surface"]["depth_words"][sample], down["surface"]["depth_words"][sample]),
+                         (0, 0x4400))
+        self.assertEqual(up["surface"]["height_words"][sample], down["surface"]["height_words"][sample])
+        self.assertEqual(up["depth"]["mlld_visible_cell_count"], 1)
+        self.assertEqual(down["depth"]["mlld_visible_cell_count"], 1)
+        self.assertFalse(up["ready_for_native_write"])
+        self.assertFalse(down["ready_for_native_write"])
+
+    def test_submerged_height_edits_recompute_vertex_depth_and_mlld(self):
+        key = (1, 2)
+        source = decode_tile(*key, root_asset({(0, 0): [layer(WATER, {(2, 3)}, depths=bytes(81))]}), lod_asset())
+        tile = apply_edits({key: source}, edit_spec(terrain=[
+            terrain_edit(key, x, y, -2.0) for x, y in ((4, 6), (6, 6), (4, 8), (6, 8), (5, 7))
+        ]))[key]
+        generated = generate_authored(tile, {})
+        self.assertEqual(generated["depth"]["mlld_visible_cell_count"], 1)
+        record, = generated["depth"]["mh2o_vertex_depth_records"]
+        self.assertEqual(record["layer_index"], 0)
+        vertices = bytes.fromhex(record["payload_hex"])
+        self.assertEqual([vertices[index] for index in (29, 30, 38, 39)], [54] * 4)
+        mlld, visible = depth.decode_mlld(bytes.fromhex(generated["depth"]["mlld_hex"]))
+        sample = 3 * SIDE + 2
+        self.assertEqual((mlld[sample], visible[sample]), (54, 1))
+        self.assertEqual(mlld.hex(), generated["depth"]["mlld_depth_hex"])
+        self.assertEqual(generated["surface"]["depth_words"][5 * 132 + 4], 0x4600)
+        self.assertEqual(source.cells[(2, 3)][0].depths, (0, 0, 0, 0))
+
+    def test_generation_keeps_lower_sloped_depth_and_upper_surface_separate(self):
+        key = (1, 2)
+        source = decode_tile(*key, root_asset({(0, 0): [
+            layer(WATER, {(2, 3)}), layer(SECOND_WATER, {(2, 3)}, 8.0),
+        ]}), lod_asset())
+        slope = [4.0] * 81
+        for index, value in ((29, 2.0), (30, 3.0), (38, 4.0), (39, 5.0)):
+            slope[index] = value
+        tile = apply_edits({key: source}, edit_spec(liquids=[
+            {"tile": list(key), "layer": 0, "heights": slope}
+        ]))[key]
+        generated = generate_authored(tile, {})
+        first, second = generated["depth"]["mh2o_vertex_depth_records"]
+        first_depths = bytes.fromhex(first["payload_hex"])
+        self.assertEqual([first_depths[position] for position in (29, 30, 38, 39)], [18, 27, 36, 45])
+        self.assertEqual(bytes.fromhex(second["payload_hex"])[29], 72)
+        self.assertEqual(bytes.fromhex(generated["depth"]["mlld_depth_hex"])[3 * SIDE + 2], 31)
+        self.assertEqual(generated["surface"]["height_words"][5 * 132 + 4], 0x4800)
+        candidate = generated["patches"]["candidate"]
+        record, = candidate["records"]
+        self.assertEqual((record["rectangle"], record["liquid"], record["surface_bounds"]),
+                         ((2, 3, 3, 4), WATER, (2.0, 5.0)))
+        self.assertFalse(candidate["native_binary_available"])
+
+    def test_cross_tile_shore_has_identical_generated_apron_words(self):
+        pairs = {}
+        west, east = (31, 26), (32, 26)
+        for key, x in ((west, 127), (east, 0)):
+            chunk_coordinate, liquid = single_cell_layer(x, 8)
+            pairs[key] = root_asset({chunk_coordinate: [liquid]}), lod_asset()
+        tiles = {key: decode_tile(*key, *assets) for key, assets in pairs.items()}
+        spec = edit_spec(terrain=[terrain_edit(west, 256, 16, 7.0)])
+        edited = apply_edits(tiles, spec, expected_tiles=set(tiles))
+        generated_west = generate_authored(edited[west], edited)
+        generated_east = generate_authored(edited[east], edited)
+        self.assertEqual((generated_west["shoreline"]["seed_count"], generated_east["shoreline"]["seed_count"]), (2, 2))
+        for col_west, col_east in ((129, 1), (130, 2)):
+            for section, plane, word in (("shoreline", "distance_words", 0), ("shoreline", "direction_words", 0),
+                                         ("surface", "height_words", 0x4400), ("surface", "depth_words", 0)):
+                self.assertEqual(generated_west[section][plane][10 * 132 + col_west], word)
+                self.assertEqual(generated_east[section][plane][10 * 132 + col_east], word)
+        self.assertIsNone(generated_west["surface"]["height_words"][0])
+        self.assertIsNone(generated_east["shoreline"]["distance_words"][0])
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            manifest = make_corpus(directory, pairs)
+            source_files = {path: path.read_bytes() for path in directory.iterdir()}
+            changes = directory / "edits.json"
+            changes.write_text(json.dumps(spec), encoding="utf-8")
+            output = directory / "candidate.json"
+            result = run_cli("generate", "--assets", directory, "--manifest", manifest,
+                             "--edits", changes, "--output", output)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            report = json.loads(output.read_text(encoding="utf-8"))
+            self.assertEqual(report["input"], "authored_root_terrain_and_layers")
+            self.assertEqual(report["edited_tiles"], [list(west), list(east)])
+            self.assertEqual({(row["x"], row["y"]) for row in report["tiles"]}, {west, east})
+            self.assertTrue(all(not row["ready_for_native_write"] for row in report["tiles"]))
+
+            partial = json.loads(source_files[manifest])
+            partial["tiles"] = [row for row in partial["tiles"] if (row["x"], row["y"]) == west]
+            partial_manifest = directory / "partial.json"
+            partial_manifest.write_text(json.dumps(partial), encoding="utf-8")
+            blocked_output = directory / "blocked.json"
+            blocked = run_cli("generate", "--assets", directory, "--manifest", partial_manifest,
+                              "--edits", changes, "--output", blocked_output)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("missing tile (32, 26)", blocked.stderr)
+            self.assertFalse(blocked_output.exists())
+            for path, contents in source_files.items():
+                self.assertEqual(path.read_bytes(), contents)
+
+    def test_generation_is_independent_of_archived_liquid_derivatives(self):
+        key = (1, 2)
+        points = {(2, 3)}
+        root = root_asset({(0, 0): [layer(WATER, points, depths=bytes(81))]})
+        poison_root = root_asset({(0, 0): [layer(WATER, points, depths=b"\xff" * 81)]})
+        poison_lod = lod_asset(literal_mlld(b"\xff" * SAMPLES, b"\xff" * (SAMPLES // 8)),
+                              liquid_patch((32, 32, 80, 80), SECOND_WATER, 30.0, 60.0),
+                              struct.pack("<4e", 2.5, -1.5, 9.0, 55.0) * (132 ** 2))
+        control = decode_tile(*key, root, lod_asset())
+        poisoned = decode_tile(*key, poison_root, poison_lod)
+        self.assertNotEqual(control.cells[(2, 3)][0].depths, poisoned.cells[(2, 3)][0].depths)
+        self.assertNotEqual(control.lod_chunks, poisoned.lod_chunks)
+        spec = edit_spec(terrain=[terrain_edit(key, 5, 7, 5.0)],
+                         liquids=[{"tile": list(key), "layer": 0, "height_delta": -1.0}])
+        fresh = generate_authored(apply_edits({key: control}, spec)[key], {})
+        self.assertEqual(fresh, generate_authored(apply_edits({key: poisoned}, spec)[key], {}))
+        self.assertEqual(fresh["depth"]["mlld_visible_cell_count"], 1)
+        self.assertEqual(fresh["shoreline"]["seed_count"], 1)
+        self.assertEqual(fresh["surface"]["height_words"][5 * 132 + 4], 0x4200)
+        self.assertNotIn("stock_layout_replay", fresh["patches"])
+
+    def test_unsupported_authored_profile_has_no_generated_payloads(self):
+        key = (1, 2)
+        unknown = (1240, 65530)
+        source = decode_tile(*key, root_asset({(0, 0): [layer(unknown, {(2, 3)})]}), lod_asset())
+        tile = apply_edits({key: source}, edit_spec(terrain=[terrain_edit(key, 5, 7, -2.0)]))[key]
+        result = generate_authored(tile, {})
+        self.assertEqual(result["depth"]["status"], "unsupported_liquid_profile")
+        self.assertNotIn("mlld_hex", result["depth"])
+        self.assertEqual(result["surface"]["height_words"], [])
+        self.assertEqual(result["patches"]["candidate"]["records"], [])
+        self.assertFalse(result["ready_for_native_write"])
+
+
 def verify_reference_corpus(directory):
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     tiles = {(entry["x"], entry["y"]): entry for entry in manifest["tiles"]}
@@ -512,6 +789,9 @@ def verify_reference_corpus(directory):
     case.assertEqual(sum(item["active_matches"] for item in masd_depth), 122203)
     case.assertEqual(sum(item["outside_active_matches"] for item in masd_depth), 406939)
     case.assertEqual(sum(item["halfway_differences"] for item in masd_depth), 6)
+    precision = [row["surface"]["depth_word_diagnostics"] for row in wet]
+    case.assertEqual(sum(item["mcvt_interval_tested"] for item in precision), 6)
+    case.assertEqual(sum(item["mcvt_interval_compatible"] for item in precision), 6)
 
     pbr = [row["patches"] for row in rows.values() if "pbr" in row["kinds"]]
     case.assertEqual(sum(patch["records"] for patch in pbr), 169)
@@ -544,19 +824,64 @@ def verify_reference_corpus(directory):
     coverage = [row["terrain_lod"] for row in rows.values()]
     case.assertTrue(all(tile["status"] == "measured" and tile["orientation"]["selected"] == "YOuter/ZeroCorner"
                         for tile in coverage))
-    for level, (different, skirt_cells) in enumerate(zip((14320, 7075, 3610, 394), (3859, 3859, 3859, 0))):
+    for level, (different, bracketed, constant, skirt_cells) in enumerate(zip(
+            (14320, 7075, 3610, 394), (14181, 6916, 3479, 363), (6198, 3355, 1824, 234), (3859, 3859, 3859, 0))):
         levels = [tile["levels"][level] for tile in coverage]
         centers = [item["center_comparison"] for item in levels]
         case.assertEqual(sum(item["compared"] for item in centers), 116585)
         case.assertTrue(all(not item["without_terrain_face"] and not item["with_conflicting_face_heights"]
                             for item in centers))
         case.assertEqual(sum(item["only_root_below_liquid"] + item["only_lod_below_liquid"] for item in centers), different)
+        case.assertEqual(sum(item["opposite_sides_of_corner_height_range"] for item in centers), bracketed)
+        case.assertEqual(sum(item["datum_disagreements_within_corner_height_range"] for item in centers),
+                         different - bracketed)
+        case.assertEqual(sum(item["datum_disagreements_at_constant_height"] for item in centers), constant)
         case.assertEqual(sum(item["skirt_projection"]["distinct_touched_liquid_cells"] for item in levels), skirt_cells)
     print("Authenticated 34 Forever 71037 ROOT/LOD pairs and verified liquid reference results")
+
+
+def verify_holdout_corpus(directory):
+    from inspect_forever_liquid import load_corpus, read_wdt, wdt_present_tiles
+
+    case = unittest.TestCase()
+    manifest, _, tiles = load_corpus(directory, MANIFEST.with_name("forever-liquid-holdout-71037.json"))
+    baseline = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    baseline_tiles = {(entry["x"], entry["y"]) for entry in baseline["tiles"]}
+    present = wdt_present_tiles(read_wdt(directory, manifest))
+    case.assertEqual(len(present), 736)
+    case.assertTrue(set(tiles) < present and baseline_tiles < present)
+    case.assertTrue(set(tiles).isdisjoint(baseline_tiles))
+    case.assertTrue(all(layer.heights is not None and layer.depths is not None
+                        for tile in tiles.values() for layer in tile.layers))
+    case.assertEqual((len(tiles), sum(bool(tile.patches) for tile in tiles.values())), (41, 36))
+    case.assertEqual(sum(len(tile.cells) for tile in tiles.values()), 154586)
+    case.assertEqual(sum(len(tile.patches) for tile in tiles.values()), 238)
+    case.assertEqual(sum(len(layers) > 1 for tile in tiles.values() for layers in tile.cells.values()), 7149)
+    case.assertEqual(sum(any(max(layer.heights) - min(layer.heights) > 0.05 for layer in layers)
+                         for tile in tiles.values() for layers in tile.cells.values()), 800)
+    case.assertEqual([sum(sample.distance == 0 for sample in tiles[key].masd)
+                      for key in ((29, 25), (32, 38), (40, 27))], [0, 25, 14])
+    case.assertEqual([len(tiles[key].patches) for key in ((30, 50), (30, 51), (34, 38))], [33, 34, 43])
+    for dx, dy, expected in ((1, 0, 21), (0, 1, 23), (1, 1, 13), (1, -1, 11)):
+        case.assertEqual(sum((x + dx, y + dy) in tiles for x, y in tiles), expected)
+    case.assertEqual(sum(all(key in tiles for key in ((x + 1, y), (x, y + 1), (x + 1, y + 1)))
+                         for x, y in tiles), 11)
+    wet = [tile for tile in tiles.values() if tile.cells]
+    comparisons = [depth.analyze(tile, tiles) for tile in wet]
+    case.assertTrue(all(item["raw_mlld_equal"] and item["attributes"]["record_mismatches"] == 0
+                        for item in comparisons))
+    samples = [item["mh2o_vertex_depth"] for item in comparisons]
+    for field, count in (("referenced_samples", 211146), ("referenced_mismatches", 0),
+                         ("unreferenced_samples", 49836), ("unreferenced_mismatches", 63),
+                         ("unreferenced_stock_nonzero", 18)):
+        case.assertEqual(sum(item[field] for item in samples), count, field)
+    print("Authenticated 41 independent Forever 71037 ROOT/LOD pairs and verified holdout geometry and depth")
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--corpus":
         verify_reference_corpus(Path(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "--holdout":
+        verify_holdout_corpus(Path(sys.argv[2]))
     else:
         unittest.main()

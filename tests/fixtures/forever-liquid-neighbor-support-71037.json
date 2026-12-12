@@ -1,0 +1,77 @@
+{
+  "formatVersion": 1,
+  "product": "wowf",
+  "build": "1.60.1.71037",
+  "map": "Azeroth",
+  "corpus": "neighbor-only support",
+  "archiveMetadata": "https://forever.rexas.tools/api/file/{fileDataID}?builds=wowf%401.60.1.71037",
+  "archiveAssets": "https://forever.rexas.tools/api/file/{fileDataID}/raw?b=wowf%401.60.1.71037",
+  "wdt": {"file": "azeroth.wdt", "fileDataID": 775971, "sha256": "160452dec4c2b0ae4cbe7468ce52fee91ac7ec521d2cb0f28e955def0d087137", "cascContentKey": "e4fb77fc12097f3b41adf2aac2d945e7", "size": 294988},
+  "databaseMetadata": "https://forever.rexas.tools/api/db2/{table}/record/{id}?builds=wowf%401.60.1.71037",
+  "selection": "Additional source tiles for the dominant incomplete-apron cases in the 41-tile holdout. Exclude these tiles from the independent holdout metrics.",
+  "liquidLayouts": [
+    {"typeId": 1297, "selector": 6025, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6027, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6028, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6029, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6030, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6035, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6036, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6037, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6038, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6039, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6040, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6046, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6047, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6048, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6049, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6050, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6051, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6052, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6053, "materialId": 130, "vertexFormat": 0}
+  ],
+  "tiles": [
+    {
+      "x": 34, "y": 37,
+      "kinds": ["mixed-liquid-types", "mlld-raw-visibility", "neighbor-only", "ocean", "pbr", "river", "sloped"],
+      "root": {"file": "azeroth_34_37.adt", "fileDataID": 778372, "sha256": "13bda34a43a4b5934d4bf1a1babbb0ff0ffce43fc480d9e2a884002c56b3c442", "cascContentKey": "507fe9315b76e2ccb030e5ed19546653", "size": 551828},
+      "lod": {"file": "azeroth_34_37_lod.adt", "fileDataID": 1287320, "sha256": "60bac3dab6fbaee66dee4e6faadc3799b750e04e2e6e8007847635f1a729e40a", "cascContentKey": "831c53e26e78725a0a44a84769313b13", "size": 396500}
+    },
+    {
+      "x": 35, "y": 37,
+      "kinds": ["neighbor-only", "pbr", "river", "sloped"],
+      "root": {"file": "azeroth_35_37.adt", "fileDataID": 778582, "sha256": "d094312a43b4893def85cf7d1e51293fac1186dd8cd24f78a64e89eceb3becbb", "cascContentKey": "ebbcabf7072df47aae5dc6d42724706c", "size": 535496},
+      "lod": {"file": "azeroth_35_37_lod.adt", "fileDataID": 1287322, "sha256": "f5f71eac5993732506fd1361a734e6bfb08eeedad19cdffa6d40b46dd1668371", "cascContentKey": "8b352f1ec266f64aa45d5e013e65ebfb", "size": 393988}
+    },
+    {
+      "x": 36, "y": 37,
+      "kinds": ["layered", "neighbor-only", "pbr", "river"],
+      "root": {"file": "azeroth_36_37.adt", "fileDataID": 778777, "sha256": "dfddefe316fd9b2a84612e9cb1bc8f9dbb633f451c54a91b9e142249c2877ad8", "cascContentKey": "79d10b691ba90ea43df836a551637bb5", "size": 506544},
+      "lod": {"file": "azeroth_36_37_lod.adt", "fileDataID": 1287324, "sha256": "44ea6adcc755f78cee3bd1221f02bf0566eade448c9ed68bb8cd390417f29b01", "cascContentKey": "acc81f85e9f091adc83de296e6260835", "size": 410296}
+    },
+    {
+      "x": 37, "y": 37,
+      "kinds": ["neighbor-only", "pbr", "river", "sparse-seeds"],
+      "root": {"file": "azeroth_37_37.adt", "fileDataID": 778967, "sha256": "6d7c6d09af27cb086dab6e7772207547823e286ac7b1a5a43c34de03595ea351", "cascContentKey": "5af72073492536d3e050e95b8294534c", "size": 458726},
+      "lod": {"file": "azeroth_37_37_lod.adt", "fileDataID": 1287325, "sha256": "f030d3d482d4a12cdac1da76ea3e8cc5994717a417e4e8196b773899a7764eb8", "cascContentKey": "6c92cd8e1d8f43ceb34c970900cc851a", "size": 409966}
+    },
+    {
+      "x": 38, "y": 37,
+      "kinds": ["dry", "neighbor-only"],
+      "root": {"file": "azeroth_38_37.adt", "fileDataID": 779152, "sha256": "cfe633e39e8752464bc383f99bd9426e57b409ca39778d5bebbe77840ccedb99", "cascContentKey": "063834b2e412cd723dc36c5d6a80cb97", "size": 454740},
+      "lod": {"file": "azeroth_38_37_lod.adt", "fileDataID": 1287327, "sha256": "463a7bd65524d31685ab7bbbb06d6a7b6f5fc04db0d93a60bf0a886cdcaebd69", "cascContentKey": "f52856a0f525fedde3070863fb8fa973", "size": 284986}
+    },
+    {
+      "x": 38, "y": 38,
+      "kinds": ["dry", "neighbor-only"],
+      "root": {"file": "azeroth_38_38.adt", "fileDataID": 779157, "sha256": "64de62ce9f6027229e761d37d9b890fab1739dd17b15c326de2714f2a9feaa76", "cascContentKey": "8da4cdfa32e17376d6772c3a3fe2eb65", "size": 454740},
+      "lod": {"file": "azeroth_38_38_lod.adt", "fileDataID": 1287379, "sha256": "802344bf86072295b40a5146c5fbcf2966dec019e5fca4d0dc7315626f46723b", "cascContentKey": "67053c1c9c90c2991d28cd62c8c3a0aa", "size": 287968}
+    },
+    {
+      "x": 38, "y": 39,
+      "kinds": ["dry", "neighbor-only"],
+      "root": {"file": "azeroth_38_39.adt", "fileDataID": 779162, "sha256": "ddbb53f27d815d77b4364ebd9e53af34505d54979bf2625b23b4984e7effabb8", "cascContentKey": "137252075c2dce0c62aff8b139b9041a", "size": 454740},
+      "lod": {"file": "azeroth_38_39_lod.adt", "fileDataID": 1287433, "sha256": "26317b8ddee6f7c139e5d2d1698d6b97df1b4877ea2715c1e7c93a6f2f39f38e", "cascContentKey": "6fa2b3e459e34009c374e98f9ed139c2", "size": 308314}
+    }
+  ]
+}

@@ -1,0 +1,290 @@
+{
+  "formatVersion": 1,
+  "product": "wowf",
+  "build": "1.60.1.71037",
+  "map": "Azeroth",
+  "corpus": "held-out",
+  "selection": "Independent Azeroth coastline, river, inland lake, layered, and dry groups selected from authored geometry before evaluating candidate predictions.",
+  "archiveMetadata": "https://forever.rexas.tools/api/file/{fileDataID}?builds=wowf%401.60.1.71037",
+  "archiveAssets": "https://forever.rexas.tools/api/file/{fileDataID}/raw?b=wowf%401.60.1.71037",
+  "databaseMetadata": "https://forever.rexas.tools/api/db2/{table}/record/{id}?builds=wowf%401.60.1.71037",
+  "wdt": {"file": "azeroth.wdt", "fileDataID": 775971, "sha256": "160452dec4c2b0ae4cbe7468ce52fee91ac7ec521d2cb0f28e955def0d087137", "cascContentKey": "e4fb77fc12097f3b41adf2aac2d945e7", "size": 294988},
+  "liquidLayouts": [
+    {"typeId": 1240, "selector": 5948, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1240, "selector": 5953, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1240, "selector": 5967, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1240, "selector": 5972, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1240, "selector": 5975, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1240, "selector": 18567, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1288, "selector": 5976, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1288, "selector": 5983, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1288, "selector": 20301, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6025, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6026, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6027, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6029, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6030, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6031, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6032, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6033, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6034, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6040, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6041, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6042, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6043, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6044, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1297, "selector": 6045, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1319, "selector": 6054, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1319, "selector": 6055, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1325, "selector": 5979, "materialId": 130, "vertexFormat": 0},
+    {"typeId": 1325, "selector": 19034, "materialId": 130, "vertexFormat": 0}
+  ],
+  "tiles": [
+    {
+      "x": 29, "y": 25,
+      "kinds": ["fully-wet", "ocean", "outer-shore-control", "pbr", "pbr-without-seeds", "sparse-seeds"],
+      "root": {"file": "azeroth_29_25.adt", "fileDataID": 777312, "sha256": "13148c69712a138cb076dda16b122a5b9218c1d06da6461323dadb9f18cad19f", "cascContentKey": "37becb14af28ede61c724023df5a2a2d", "size": 568284},
+      "lod": {"file": "azeroth_29_25_lod.adt", "fileDataID": 1286838, "sha256": "e295a060b65a3beba4f644a7fb60f10fb06590cd79b1d7d4d09bc04bea85ec05", "cascContentKey": "1ebdd10d215fa50f75ff27cbbe575edd", "size": 449236}
+    },
+    {
+      "x": 29, "y": 26,
+      "kinds": ["ocean", "outer-shore-control", "pbr"],
+      "root": {"file": "azeroth_29_26.adt", "fileDataID": 777317, "sha256": "277e41811888c4db4099464ce49355f017e09c445a543038f65907de13360803", "cascContentKey": "00a2549f4551c491fa2275f6c9ef7b2f", "size": 543047},
+      "lod": {"file": "azeroth_29_26_lod.adt", "fileDataID": 1286880, "sha256": "d9b1ff8f6c9c964bc4e70027e6da9eded5f8bdf5e84f4844acbfc3db94cc9125", "cascContentKey": "92a0085ebd400e896022b60d39f98e95", "size": 449006}
+    },
+    {
+      "x": 29, "y": 27,
+      "kinds": ["ocean", "outer-shore-control", "pbr"],
+      "root": {"file": "azeroth_29_27.adt", "fileDataID": 777322, "sha256": "4aae1142c3de750871bf980c68461a23dcc40e42650102b1b6dd5887b58c5f98", "cascContentKey": "1faf2ba5d58e5fd59007fa94bd072903", "size": 472593},
+      "lod": {"file": "azeroth_29_27_lod.adt", "fileDataID": 1286925, "sha256": "b40919adbdfa7b32f1c63d6f951b40d62a895435d0831e6aef977164d1e93661", "cascContentKey": "f0d1f0e05fd98329286b101875c6c388", "size": 412296}
+    },
+    {
+      "x": 30, "y": 50,
+      "kinds": ["dense-overlap", "lake", "layered", "mixed-liquid-types", "pbr", "river", "sloped", "stacked-flats"],
+      "root": {"file": "azeroth_30_50.adt", "fileDataID": 777637, "sha256": "d8903b75712fa209bdbf4477b7c96d0f89c543bb881e7dce9d10e57b239d4802", "cascContentKey": "30298fa8d493ad83d7d5dc4edb055b29", "size": 507095},
+      "lod": {"file": "azeroth_30_50_lod.adt", "fileDataID": 1287945, "sha256": "5ed49a41536f7f1c81f06fdc7fced3571c21ebdae4213439be766195359ccba3", "cascContentKey": "1c501d8b6f8346c4f2c6cfc9e51b1e8d", "size": 394400}
+    },
+    {
+      "x": 30, "y": 51,
+      "kinds": ["dense-overlap", "lake", "layered", "mixed-liquid-types", "pbr", "river", "sloped", "stacked-flats"],
+      "root": {"file": "azeroth_30_51.adt", "fileDataID": 777642, "sha256": "b661947bd6ba28de641d57622bfc38e9951003c96802888e86aec3ddd053bb00", "cascContentKey": "b93031b441918a7017788adb2d51ce99", "size": 518934},
+      "lod": {"file": "azeroth_30_51_lod.adt", "fileDataID": 1287980, "sha256": "8857c4c01a2e94fddaac2913a64bfbbccd30976fe4deb9c24ad120c6090c2d0e", "cascContentKey": "3fa9c1c455178fbeb1ddf49c9349a6a7", "size": 389142}
+    },
+    {
+      "x": 31, "y": 55,
+      "kinds": ["ocean", "pbr", "tropical-coast-grid"],
+      "root": {"file": "azeroth_31_55.adt", "fileDataID": 777862, "sha256": "42aee68c427339fa7f89d5bb32fae46d3cc733f02020a35c90a70e9f703b8c15", "cascContentKey": "6ef33f2302c1f8126328fdc3414d1f90", "size": 542754},
+      "lod": {"file": "azeroth_31_55_lod.adt", "fileDataID": 1288117, "sha256": "6733c4cd5541a3fc5b7c7e8fcb4f3dd4e2289e9477b933efa486714d691340da", "cascContentKey": "1b46ba3b4f082e0d163992dda126bb4b", "size": 421064}
+    },
+    {
+      "x": 31, "y": 56,
+      "kinds": ["ocean", "pbr", "tropical-coast-grid"],
+      "root": {"file": "azeroth_31_56.adt", "fileDataID": 777867, "sha256": "8d577df342c6624de27c0a2b4784de510b2868f57a49415adc91ac28b7c15110", "cascContentKey": "a2f5919f6a144b6c14361609c352520f", "size": 471815},
+      "lod": {"file": "azeroth_31_56_lod.adt", "fileDataID": 1288147, "sha256": "18c23971291afaa5ab1d40217e50cc7df85c6da3fde88e44bbc2259405bf49cc", "cascContentKey": "6a5e84553df943a807b2b23fbb5f9f8f", "size": 411948}
+    },
+    {
+      "x": 32, "y": 38,
+      "kinds": ["coastal-apron-grid", "ocean", "pbr", "sparse-seeds"],
+      "root": {"file": "azeroth_32_38.adt", "fileDataID": 777977, "sha256": "bebccf5fd7a11cb1945973550b8651faf2f96d034ddd5d3f374a29c3581e0cb8", "cascContentKey": "c57836e8cd124d2f455cd8d63c74b9ed", "size": 437016},
+      "lod": {"file": "azeroth_32_38_lod.adt", "fileDataID": 1287365, "sha256": "e1288fae8068179dfed9fa0c9ce288b102a7c5c85c1c8ab3feee70aa266cf017", "cascContentKey": "c738c4a372a358219f0f47e57500f888", "size": 453684}
+    },
+    {
+      "x": 32, "y": 39,
+      "kinds": ["coastal-apron-grid", "ocean", "pbr"],
+      "root": {"file": "azeroth_32_39.adt", "fileDataID": 777982, "sha256": "70822ebdcd44bdeb46d8d1bf1ab497c838773d59653b7ac21567ee27f9ec61e9", "cascContentKey": "8d7177c2aaad6f1826e02b72c8ee0118", "size": 570692},
+      "lod": {"file": "azeroth_32_39_lod.adt", "fileDataID": 1287421, "sha256": "55217964e662c2cd5c7b716b485cc60d943354006cb610bf1f0b890fd6b7ae6f", "cascContentKey": "c95aeab339cef5941e58c05a19721044", "size": 425310}
+    },
+    {
+      "x": 32, "y": 55,
+      "kinds": ["dense-overlap", "lake", "layered", "mixed-liquid-types", "ocean", "pbr", "river", "sloped", "tropical-coast-grid"],
+      "root": {"file": "azeroth_32_55.adt", "fileDataID": 778062, "sha256": "9ef7f91df7f1a07e5e56cdc2e80c0f1453b6c4c3c68e2196459cba49b0527f14", "cascContentKey": "b090b61f0e30548060568dd341c54aaa", "size": 491704},
+      "lod": {"file": "azeroth_32_55_lod.adt", "fileDataID": 1288119, "sha256": "bbfc11500486e39c7fe52b5543f034ac185024ef920639eed5763a55b4f85b9a", "cascContentKey": "f1ede082b92c6fd5e8d1e80688d6a312", "size": 387476}
+    },
+    {
+      "x": 32, "y": 56,
+      "kinds": ["dry", "tropical-coast-grid"],
+      "root": {"file": "azeroth_32_56.adt", "fileDataID": 778067, "sha256": "449774c3bbd26a13c8019ff5c542807734373936f187da4dd5d24f2d5455d1b1", "cascContentKey": "808ac7edb4eb0deea42ca39b20f8fb37", "size": 454740},
+      "lod": {"file": "azeroth_32_56_lod.adt", "fileDataID": 1288150, "sha256": "8238d86d3fb1693801d3b577af593032c3bbfa2f34e0ec927d1db0ee073f4d1d", "cascContentKey": "8acb33126c609522fa40e3a2461f53db", "size": 297778}
+    },
+    {
+      "x": 33, "y": 32,
+      "kinds": ["lake", "mixed-liquid-types", "pbr", "river", "river-mouth-grid", "sloped"],
+      "root": {"file": "azeroth_33_32.adt", "fileDataID": 778147, "sha256": "79e97945f86f65200bd1ce0d60b2356bd33064192dfb4cd2bb506c1c265f6f03", "cascContentKey": "ce26047e12952aa8f56b5d5cad26e26f", "size": 469582},
+      "lod": {"file": "azeroth_33_32_lod.adt", "fileDataID": 1287119, "sha256": "e4242d891d4a88d57133c6f1349d628c104580df2408e340faf1bb257cade678", "cascContentKey": "93359e399aa72e5d3a5e82f9c53bad7c", "size": 391676}
+    },
+    {
+      "x": 33, "y": 33,
+      "kinds": ["mixed-liquid-types", "ocean", "pbr", "river", "river-mouth-grid", "sloped"],
+      "root": {"file": "azeroth_33_33.adt", "fileDataID": 778152, "sha256": "d72c37575ef4fa08d357849068817205e236c1ef914b68958edf87d94e030fb0", "cascContentKey": "216058dd1a938383409b1c8da6ba34c9", "size": 482210},
+      "lod": {"file": "azeroth_33_33_lod.adt", "fileDataID": 1287157, "sha256": "c4a033c9a073c194cf5454d086ba6df7580e3cb03827531a14163c5798ba0b94", "cascContentKey": "dbb357cf3cb48f371e16ba01d488a8bc", "size": 393864}
+    },
+    {
+      "x": 33, "y": 34,
+      "kinds": ["ocean", "pbr", "river-mouth-grid"],
+      "root": {"file": "azeroth_33_34.adt", "fileDataID": 778157, "sha256": "5c33fff365601ff2db989c9f29ccad00b48357594190edf7e31b48ed0c94a763", "cascContentKey": "ca6e662d498853d32a3dc24bcb717242", "size": 554188},
+      "lod": {"file": "azeroth_33_34_lod.adt", "fileDataID": 1287196, "sha256": "d19dd56eb03183e3ad46dc8a52fc28b901c7002ad4ce37ff9e3fd8651588018a", "cascContentKey": "54cd5a577241fee36879dfc7cc739b9a", "size": 408882}
+    },
+    {
+      "x": 33, "y": 38,
+      "kinds": ["coastal-apron-grid", "mixed-liquid-types", "ocean", "pbr", "river", "sloped", "swamp"],
+      "root": {"file": "azeroth_33_38.adt", "fileDataID": 778177, "sha256": "23811b273542b77cb5eb0e2da398b52b2698105dd17a2268e163135911c18acd", "cascContentKey": "454911e3ca7556a07e307ac5a43a6714", "size": 561596},
+      "lod": {"file": "azeroth_33_38_lod.adt", "fileDataID": 1287369, "sha256": "fb7ce5fe6df2a4a314600d146e614b5cc8d6c67f40dfda0d8de0009f34980041", "cascContentKey": "b4dab0992b83a32bdb6152448b1cb8c5", "size": 404090}
+    },
+    {
+      "x": 33, "y": 39,
+      "kinds": ["coastal-apron-grid", "ocean", "pbr"],
+      "root": {"file": "azeroth_33_39.adt", "fileDataID": 778182, "sha256": "baa5b6b0be91d97ab9045bcb81303cd579a7d3b5d1ae2555a55b9d591a85f362", "cascContentKey": "17fb72f97a4dd9dde5328c39bda817b9", "size": 528887},
+      "lod": {"file": "azeroth_33_39_lod.adt", "fileDataID": 1287423, "sha256": "195e582bc8ec6e6c7662f6120ef1cc3f839114435ce39b2d566c593410f067fd", "cascContentKey": "ade73c5e5e967a5c423416021869bd91", "size": 428402}
+    },
+    {
+      "x": 34, "y": 32,
+      "kinds": ["pbr", "river", "river-mouth-grid", "sloped"],
+      "root": {"file": "azeroth_34_32.adt", "fileDataID": 778347, "sha256": "72a7b48ed45ed14f77852837e9ac73e222d2be57bf831bba624cbc6c85d24beb", "cascContentKey": "4e2ab0c9633368a712485e3ca0ebbab9", "size": 468239},
+      "lod": {"file": "azeroth_34_32_lod.adt", "fileDataID": 1287121, "sha256": "30da094cf6fe1da642cdc507e0841b0634f6502934390ab6e7f2499abe7bcb1f", "cascContentKey": "6685fa5b3ce622c38b877ecfd1997f3c", "size": 406580}
+    },
+    {
+      "x": 34, "y": 33,
+      "kinds": ["dry", "river-mouth-grid"],
+      "root": {"file": "azeroth_34_33.adt", "fileDataID": 778352, "sha256": "6ebedc2ac5e53157d54f8dca31b056b4eb18e0f30b0a04065fa14ab382edc1f9", "cascContentKey": "e7cae679604f4282d0e32dadd1427087", "size": 454740},
+      "lod": {"file": "azeroth_34_33_lod.adt", "fileDataID": 1287158, "sha256": "aad562469b1ebb473c0ef9eb8074899c6fc4c74e7cd9fb3eda4bf3cf73e05c74", "cascContentKey": "f6a01ff1df173caf69ee4b50e46349cb", "size": 245218}
+    },
+    {
+      "x": 34, "y": 34,
+      "kinds": ["ocean", "pbr", "river-mouth-grid"],
+      "root": {"file": "azeroth_34_34.adt", "fileDataID": 778357, "sha256": "2beaf4336fbccc926c1b1707290c64777a0f91b17181df68efaa1341bb376d46", "cascContentKey": "44ce0b3566f7ad9c40199a7bc2249af1", "size": 462334},
+      "lod": {"file": "azeroth_34_34_lod.adt", "fileDataID": 1287197, "sha256": "af9adbe7416fd89fbe8ce7222116cb482d5f114427ac912af6494fd4c2a1fab8", "cascContentKey": "d2ae3dca5fde30bbd3ac3defe3ced14f", "size": 428426}
+    },
+    {
+      "x": 34, "y": 38,
+      "kinds": ["coastal-apron-grid", "mixed-liquid-types", "ocean", "pbr", "river", "swamp"],
+      "root": {"file": "azeroth_34_38.adt", "fileDataID": 778377, "sha256": "ebc6b18ce019d2891a5cffc3a9aa1707d0d1b2f51ad5a9df5b095a4f02754641", "cascContentKey": "ef6b3f48e202a7b8f6a991487b18594a", "size": 520832},
+      "lod": {"file": "azeroth_34_38_lod.adt", "fileDataID": 1287371, "sha256": "0d28c104a6e2c21d1026099899ffd1b051e62288b17cbe95b13799146d680fee", "cascContentKey": "89ace85c94ef112160ecd31d9f9e558e", "size": 402278}
+    },
+    {
+      "x": 34, "y": 39,
+      "kinds": ["coastal-apron-grid", "lake", "mixed-liquid-types", "ocean", "pbr"],
+      "root": {"file": "azeroth_34_39.adt", "fileDataID": 778382, "sha256": "8eb3ddf83e22da3031ad0c07659ee1f325e2d95ddf543198e917cb30f93d12c7", "cascContentKey": "c4f896f38d00f332c836efe2c62e5ab1", "size": 473547},
+      "lod": {"file": "azeroth_34_39_lod.adt", "fileDataID": 1287425, "sha256": "3ccbda30889f3ee9b10c3dd2be97598fa97c3b504748e6aafdf63ddc9e73c2cf", "cascContentKey": "931084594fe96dc20df0714ecfdfc986", "size": 433960}
+    },
+    {
+      "x": 35, "y": 38,
+      "kinds": ["lake", "mixed-liquid-types", "pbr", "river", "swamp", "wetlands-layer-grid"],
+      "root": {"file": "azeroth_35_38.adt", "fileDataID": 778587, "sha256": "343f16d91018a578c02a1ab69d743b0a49e30ce1841bd037b1bb8dca1b974d51", "cascContentKey": "b5cd05df72d56341c2aa4e3fcd1d3839", "size": 466563},
+      "lod": {"file": "azeroth_35_38_lod.adt", "fileDataID": 1287373, "sha256": "1ab2324fd137917c5b903b857545e2bb3f56c51f9100c65e7491a759da5dd770", "cascContentKey": "4bc0eb1fb94f87d9a66602d1e7fe879f", "size": 431900}
+    },
+    {
+      "x": 35, "y": 39,
+      "kinds": ["lake", "pbr", "wetlands-layer-grid"],
+      "root": {"file": "azeroth_35_39.adt", "fileDataID": 778592, "sha256": "4b94f9c1b95995f048bb92eff02026008d85b5811a2430126c971ef2e6b40dca", "cascContentKey": "aa52fd86d45c7c239992773a6ff92c5c", "size": 471085},
+      "lod": {"file": "azeroth_35_39_lod.adt", "fileDataID": 1287426, "sha256": "326c5f69d99f4b7ca63de55b0aa7397a0acf3d452ecdedd44c6eac5bf6657a7f", "cascContentKey": "3524a17cb5915489a49664cc9f57d8c2", "size": 414594}
+    },
+    {
+      "x": 35, "y": 50,
+      "kinds": ["dense-overlap", "lake", "layered", "mixed-liquid-types", "pbr", "river", "sloped", "stacked-flats"],
+      "root": {"file": "azeroth_35_50.adt", "fileDataID": 778647, "sha256": "7dce7af008f9ef31cace4f60deb5e1486b209fde2687a403628b50103ec74cbe", "cascContentKey": "41f2564c193bce637f11612f9bd7cf6f", "size": 488120},
+      "lod": {"file": "azeroth_35_50_lod.adt", "fileDataID": 1287958, "sha256": "f90749eb8bbf156bcc99fdd3dc7f5a2bbb159cadd23601e9ab9762d3e96f1bc3", "cascContentKey": "18f10298177447e277ab22f01a45e561", "size": 479708}
+    },
+    {
+      "x": 35, "y": 51,
+      "kinds": ["pbr", "river", "stacked-flats"],
+      "root": {"file": "azeroth_35_51.adt", "fileDataID": 778652, "sha256": "bc6d7679990e6fbb6f7fe4a7bbc5bd19052de50f2903d11782958e36689c005c", "cascContentKey": "89e22e9d0ee6a9d6cb04f40065d4549a", "size": 468692},
+      "lod": {"file": "azeroth_35_51_lod.adt", "fileDataID": 1287992, "sha256": "62c571b6b16f8f4cdf6f8f299d5c7124eae8e8b4d5a5399cd8734029b22eeee7", "cascContentKey": "038c81fb83dcc8d65a7be75fd74ee3ac", "size": 528460}
+    },
+    {
+      "x": 36, "y": 27,
+      "kinds": ["one-cell-overlap-grid", "pbr", "river"],
+      "root": {"file": "azeroth_36_27.adt", "fileDataID": 778727, "sha256": "6988058382a24547cfb721c78663b626e3e6b0294d064efa23eb826b78579d98", "cascContentKey": "aa8ba15de3cdba99f5e269c6135e7341", "size": 482647},
+      "lod": {"file": "azeroth_36_27_lod.adt", "fileDataID": 1286938, "sha256": "66710f01ee5d46cc408d66d9b0132908a4772d53d793f2ab7ec2f8333da0eb7d", "cascContentKey": "8ffe46813a7dd13c310d3aec61a5d0fc", "size": 462112}
+    },
+    {
+      "x": 36, "y": 28,
+      "kinds": ["lake", "layered", "mixed-liquid-types", "one-cell-overlap-grid", "pbr", "river"],
+      "root": {"file": "azeroth_36_28.adt", "fileDataID": 778732, "sha256": "6663273c7bcd319dc1871114c550bf70c92643dbe9930712ca2b6c3bf06ed90e", "cascContentKey": "e47fcad33d5d8982845b528064eeebed", "size": 479913},
+      "lod": {"file": "azeroth_36_28_lod.adt", "fileDataID": 1286983, "sha256": "a06bce813d98a844823aa36da4e6a147dd43c0dc686bc4b5387853e5da3c0e3f", "cascContentKey": "31c2647487c200f45d01772baf76d147", "size": 405584}
+    },
+    {
+      "x": 36, "y": 38,
+      "kinds": ["lake", "layered", "mixed-liquid-types", "pbr", "river", "swamp", "wetlands-layer-grid"],
+      "root": {"file": "azeroth_36_38.adt", "fileDataID": 778782, "sha256": "d8446fd07cbdc365aa11fc07885e1b826a30e46d16247d5aa4dcfb1368636ebf", "cascContentKey": "1c70d313831369711c6b3f217815ab7f", "size": 467898},
+      "lod": {"file": "azeroth_36_38_lod.adt", "fileDataID": 1287375, "sha256": "ce1235fe723d88dba2e99b837bff4dd3e173dde976c8e4fd402939d529f167a2", "cascContentKey": "64cc46500e4bc57d16c5011f6c68d915", "size": 415714}
+    },
+    {
+      "x": 36, "y": 39,
+      "kinds": ["lake", "pbr", "wetlands-layer-grid"],
+      "root": {"file": "azeroth_36_39.adt", "fileDataID": 778787, "sha256": "ba769ddce2dcea37b6b0af5386a74d5e610f59e0de16cb286847e77177df5747", "cascContentKey": "616378cf4a259fcc709f04dae8bf9d0f", "size": 472689},
+      "lod": {"file": "azeroth_36_39_lod.adt", "fileDataID": 1287428, "sha256": "a71ecc326de1a9cfa3ca71b68419485c10a860a6ed736dd5d496babb79368559", "cascContentKey": "798b8da8e76c6a75bb3dcfca28742cfa", "size": 449858}
+    },
+    {
+      "x": 37, "y": 27,
+      "kinds": ["dry", "one-cell-overlap-grid"],
+      "root": {"file": "azeroth_37_27.adt", "fileDataID": 778917, "sha256": "7af2b1a76a9dfb44a3270ebbcda5d212ec255af989b809dcba202b0dadd13850", "cascContentKey": "eb3ee28617450858001f7b5d12d10fb3", "size": 454740},
+      "lod": {"file": "azeroth_37_27_lod.adt", "fileDataID": 1286940, "sha256": "938a12ea9bbafea36cd869e566c3a220a853da0ddc8e24d3d5b0b731a155d888", "cascContentKey": "1ae03366d8c4d360532baa1deb8a92c7", "size": 355048}
+    },
+    {
+      "x": 37, "y": 28,
+      "kinds": ["lake", "one-cell-overlap-grid", "pbr"],
+      "root": {"file": "azeroth_37_28.adt", "fileDataID": 778922, "sha256": "74f8c328f03c73e1715eb04e413d784eb67896bfd4cbed283c735db367cfe918", "cascContentKey": "d48b50bc634b993854fb776566fe7ab5", "size": 464575},
+      "lod": {"file": "azeroth_37_28_lod.adt", "fileDataID": 1286985, "sha256": "e8cc8d2ea6d082c8fa09d6a27896b40680bbc1ec48feff87a75cbc6d04f19910", "cascContentKey": "44dda0b48b3ee68ad9629d7c76b40315", "size": 390930}
+    },
+    {
+      "x": 37, "y": 38,
+      "kinds": ["pbr", "river", "swamp", "wetlands-layer-grid"],
+      "root": {"file": "azeroth_37_38.adt", "fileDataID": 778972, "sha256": "ce789834a7ef7abce59438e33255cc7fb8268572a2f938757196ca803454348c", "cascContentKey": "f89eecf2dccc1b3eecb0c12f03af41f3", "size": 473667},
+      "lod": {"file": "azeroth_37_38_lod.adt", "fileDataID": 1287377, "sha256": "c3216662b21dbbb763d65717a037ae36eb1183361a2d52c9b51f411d8437f6cc", "cascContentKey": "cc973f0e3a1a74f4bafdf0900422e172", "size": 387560}
+    },
+    {
+      "x": 37, "y": 39,
+      "kinds": ["mixed-liquid-types", "pbr", "river", "sloped", "springwater", "swamp", "wetlands-layer-grid"],
+      "root": {"file": "azeroth_37_39.adt", "fileDataID": 778977, "sha256": "95da54c0a310d7e41994529736ba9059d158935e36c08b1fef3020c6541108ba", "cascContentKey": "798289fca55b4968ef1dba9043d60454", "size": 497087},
+      "lod": {"file": "azeroth_37_39_lod.adt", "fileDataID": 1287430, "sha256": "b5476f5ce46363eb92d2874098d87dfa7adb13afb454f87b48abdd19f3ad6069", "cascContentKey": "673825907bcea5feb5d1ac84f19d0d19", "size": 408212}
+    },
+    {
+      "x": 37, "y": 40,
+      "kinds": ["high-lake-cascade-grid", "lake", "mixed-liquid-types", "pbr", "river", "sloped", "springwater", "swamp"],
+      "root": {"file": "azeroth_37_40.adt", "fileDataID": 778982, "sha256": "204639352a860ec4dadf676feeb1a955ed8ae4559e71eff42728a5ea837dc551", "cascContentKey": "af9809144c2f6259ff45acb12f6ff84c", "size": 471775},
+      "lod": {"file": "azeroth_37_40_lod.adt", "fileDataID": 1287486, "sha256": "fa772c2f2ed29d261ebbf6074802e7675d92f3c7422432e7ed78e95940618bd1", "cascContentKey": "6ae8039869ac25280aa9bc109eae5e2a", "size": 464120}
+    },
+    {
+      "x": 37, "y": 41,
+      "kinds": ["high-lake-cascade-grid", "lake", "pbr", "sloped"],
+      "root": {"file": "azeroth_37_41.adt", "fileDataID": 778987, "sha256": "528dcdbf476c9a52dffd55d48318c93d21b504d5a90ff878dd2a035922b4e657", "cascContentKey": "9a900f7ddbbbcf751ff37f5762f9cf49", "size": 474429},
+      "lod": {"file": "azeroth_37_41_lod.adt", "fileDataID": 1287543, "sha256": "720b57f6a4274b3a3e35d8d07ba60e6f05e54f405429286b3011882be2960721", "cascContentKey": "8c4df151389edebb88f68cb28df9b7e7", "size": 434344}
+    },
+    {
+      "x": 38, "y": 40,
+      "kinds": ["high-lake-cascade-grid", "lake", "mixed-liquid-types", "pbr", "river", "sloped", "springwater"],
+      "root": {"file": "azeroth_38_40.adt", "fileDataID": 779167, "sha256": "1988392c9ff5366b6077bd9cf584d0ed2958e0e036088004555f87d599ae5fd7", "cascContentKey": "fdca76a5f75187293fbfca9b760ef47c", "size": 491166},
+      "lod": {"file": "azeroth_38_40_lod.adt", "fileDataID": 1287488, "sha256": "87ef070de266332c6e14ad8c84f2fa47a870c134a16ec1c566ee99f75725e845", "cascContentKey": "a5b5966a37c9b597083926f557229f3d", "size": 467706}
+    },
+    {
+      "x": 38, "y": 41,
+      "kinds": ["high-lake-cascade-grid", "lake", "pbr", "sloped"],
+      "root": {"file": "azeroth_38_41.adt", "fileDataID": 779172, "sha256": "a6d63dedbd611f1dbd52cfdb15022953e5fc2dc344d990dab364cc4fed4d3e6a", "cascContentKey": "2f95b3efe50f1b43d02748710d9b41b9", "size": 541683},
+      "lod": {"file": "azeroth_38_41_lod.adt", "fileDataID": 1287545, "sha256": "bf9d82c8c0ca110123dfba1add5e2e2d7a913afe4ae2bb5eb414fd1db6906fad", "cascContentKey": "62d6b0f4e91e9186bb3c9277559efd31", "size": 408184}
+    },
+    {
+      "x": 39, "y": 26,
+      "kinds": ["dry", "sparse-seed-grid"],
+      "root": {"file": "azeroth_39_26.adt", "fileDataID": 779282, "sha256": "a2cc49c0d74fdf0acd3678ffaa6d63e539c0a8e2a4357175688ff4a3149d41b6", "cascContentKey": "c914f920efab45b7bcde23c8ae4e9899", "size": 454740},
+      "lod": {"file": "azeroth_39_26_lod.adt", "fileDataID": 1286899, "sha256": "a8e9b1d45e228999346ad3f3c7e188374c1a8b98a3d30736c0cfbf1989ee1269", "cascContentKey": "a96ac91beb57abf39ed9bd8d1014dde7", "size": 257866}
+    },
+    {
+      "x": 39, "y": 27,
+      "kinds": ["lake", "pbr", "sparse-seed-grid"],
+      "root": {"file": "azeroth_39_27.adt", "fileDataID": 779287, "sha256": "0ff03ebfb6a53fd871c231601c5ce8fc1d3987dc823b669f6d828f6b84b92a8d", "cascContentKey": "e13b7fc09a32731bc3958feb99d199dd", "size": 467293},
+      "lod": {"file": "azeroth_39_27_lod.adt", "fileDataID": 1286945, "sha256": "60e0a779c1f99b51e607cdde025ef92f0388e15257a52fba68c54c8ac3c1a45e", "cascContentKey": "bdbcf8696db2d5829376c6d1a287c55d", "size": 457604}
+    },
+    {
+      "x": 40, "y": 26,
+      "kinds": ["dry", "sparse-seed-grid"],
+      "root": {"file": "azeroth_40_26.adt", "fileDataID": 779467, "sha256": "c36997a69082d4e4856ec92c54b291255434d0dc8406d23d988e206a21ad6978", "cascContentKey": "0a2309c177dd1d1ac6dc16c8cb4acf7a", "size": 454740},
+      "lod": {"file": "azeroth_40_26_lod.adt", "fileDataID": 1286901, "sha256": "9c4313ffaed7bd1fa4252f7f29f5d56eeaae36ab70a004be6e278a058df3693c", "cascContentKey": "3df7b4fa6c6b06ae531cac0b2f94e5bb", "size": 277456}
+    },
+    {
+      "x": 40, "y": 27,
+      "kinds": ["lake", "pbr", "sparse-seed-grid", "sparse-seeds"],
+      "root": {"file": "azeroth_40_27.adt", "fileDataID": 779472, "sha256": "abe6e7460ca4b99ba84a69187cdf8e8a4f3bbcb9937fe19c27dcb6cc032a45db", "cascContentKey": "4d174afd39b0046ef26b9828dca319f4", "size": 459179},
+      "lod": {"file": "azeroth_40_27_lod.adt", "fileDataID": 1286947, "sha256": "b75e0b1c985339a90ef3477813be30ed16a0b3a2723cbb432011b9cf41289c36", "cascContentKey": "b1894fdf9ff7e2e034fead061e9512b8", "size": 396312}
+    }
+  ]
+}

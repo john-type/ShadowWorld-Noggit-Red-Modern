@@ -1,0 +1,46 @@
+{
+  "formatVersion": 1,
+  "product": "wowf",
+  "build": "1.60.1.71037",
+  "map": "Azeroth",
+  "selection": "Five authenticated neighborhood tiles that resolve omitted seam context in the baseline MALP tessellation audit.",
+  "archiveMetadata": "https://forever.rexas.tools/api/file/{fileDataID}?builds=wowf%401.60.1.71037",
+  "archiveAssets": "https://forever.rexas.tools/api/file/{fileDataID}/raw?b=wowf%401.60.1.71037",
+  "databaseMetadata": "https://forever.rexas.tools/api/db2/{table}/record/{id}?builds=wowf%401.60.1.71037",
+  "wdt": {"file": "azeroth.wdt", "fileDataID": 775971, "sha256": "160452dec4c2b0ae4cbe7468ce52fee91ac7ec521d2cb0f28e955def0d087137", "cascContentKey": "e4fb77fc12097f3b41adf2aac2d945e7", "size": 294988},
+  "liquidLayouts": [
+    {"typeId": 1288, "selector": 5991, "materialId": 130, "vertexFormat": 0}
+  ],
+  "tiles": [
+    {
+      "x": 34, "y": 25,
+      "kinds": ["ocean", "pbr"],
+      "root": {"file": "azeroth_34_25.adt", "fileDataID": 778312, "sha256": "b298b7e7b2c6006a387e203e8ea7ef431be52048ed28ae70b5f967eca8feeeb6", "cascContentKey": "a716f050304d1024c0d5a13ecabae79d", "size": 500185},
+      "lod": {"file": "azeroth_34_25_lod.adt", "fileDataID": 1286845, "sha256": "19badae90ef8e454514c54aea402189710755f85fb8bcbef8bdfcf18458afdfd", "cascContentKey": "edbaa8890277a9c2818f375c21296337", "size": 468420}
+    },
+    {
+      "x": 32, "y": 29,
+      "kinds": ["lake", "pbr"],
+      "root": {"file": "azeroth_32_29.adt", "fileDataID": 777932, "sha256": "41a85d6ec85d109b62e54c854c49d901df94583902ebf6cd4bec5b7f8318be8a", "cascContentKey": "2f9da6d32d2208c1fac3fe657f66996e", "size": 488232},
+      "lod": {"file": "azeroth_32_29_lod.adt", "fileDataID": 1287010, "sha256": "aabda0cd9867d5f0d8e0a949e20d041c386268a3fb2a1384ab0d523d09c80f4f", "cascContentKey": "f2613d240872de80527a89a8050ebb94", "size": 446496}
+    },
+    {
+      "x": 30, "y": 30,
+      "kinds": ["lake", "layered", "mixed-liquid-types", "pbr", "river"],
+      "root": {"file": "azeroth_30_30.adt", "fileDataID": 777537, "sha256": "d322c7ca98cb9dcb123d34681e61a0d4bd808a7561905268a0e971e92ce22c21", "cascContentKey": "9724022ab3902269f3ecb32f4db32253", "size": 535213},
+      "lod": {"file": "azeroth_30_30_lod.adt", "fileDataID": 1287045, "sha256": "2a3c9effc8ce65b32c0a1af50419e8969fabcaa1798f42c7c2a446f5b1fa3aad", "cascContentKey": "4a9101e30f6a6d49b81faf3c25b78a7a", "size": 449510}
+    },
+    {
+      "x": 31, "y": 31,
+      "kinds": ["lake", "pbr"],
+      "root": {"file": "azeroth_31_31.adt", "fileDataID": 777742, "sha256": "3c7ff1f49a99c05d37b2dc653d38c16a3f71d023d52a7e53cf622c24aee4fb31", "cascContentKey": "76d9e7c1ed48fa22acbf344b2cd02fe2", "size": 461556},
+      "lod": {"file": "azeroth_31_31_lod.adt", "fileDataID": 1287084, "sha256": "605bec4ba923d7486c60a18a77641428e0e1d5c8adbac413c340a4bc812a91be", "cascContentKey": "49a7a3f3b80c0237729a01bae3474ee4", "size": 542648}
+    },
+    {
+      "x": 30, "y": 48,
+      "kinds": ["lake", "pbr"],
+      "root": {"file": "azeroth_30_48.adt", "fileDataID": 777627, "sha256": "868ca7f5c96d97969ba45642dac089d504eec4121ed9b0080d7f9a23dbc4570e", "cascContentKey": "e856b86da0ead81cfb83962ca9b0e955", "size": 461436},
+      "lod": {"file": "azeroth_30_48_lod.adt", "fileDataID": 1287880, "sha256": "b84911e4fef3ce2439579766189cc85ea804007c98f9ae9edc6dddc9d114fc52", "cascContentKey": "6bbc679e29253be8ce066f8d665c3165", "size": 408648}
+    }
+  ]
+}

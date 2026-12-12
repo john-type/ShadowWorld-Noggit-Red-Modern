@@ -8,6 +8,7 @@ set(NOGGIT_SOURCE "${CMAKE_CURRENT_LIST_DIR}/../src")
 set(NOGGIT_FOREVER_FIXTURE_DIR "" CACHE PATH "Directory containing the original Forever 71037 azeroth_31_28 split tile")
 set(NOGGIT_FOREVER_WET_FIXTURE_DIR "" CACHE PATH "Directory containing original Forever 71037 wet Azeroth split tiles")
 set(NOGGIT_FOREVER_SEAM_PROJECT_FIXTURE_DIR "" CACHE PATH "Directory containing the optional Azeroth 31,26 and 32,26 project ROOT and LOD fixtures")
+set(NOGGIT_FOREVER_LIQUID_REFERENCE_DIR "" CACHE PATH "Directory containing the optional authenticated Forever 71037 liquid reference corpus")
 function(noggit_test name)
   cmake_parse_arguments(TEST "" "" "ARGS" ${ARGN})
   add_executable(${name} ${TEST_UNPARSED_ARGUMENTS})
@@ -70,6 +71,17 @@ find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
   add_test(NAME compare_azeroth_31_28
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/test_compare_azeroth_31_28.py")
+  if(Python3_VERSION VERSION_GREATER_EQUAL "3.10")
+    add_test(NAME forever_liquid_reference
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/test_forever_liquid_reference.py")
+    if(NOGGIT_FOREVER_LIQUID_REFERENCE_DIR)
+      add_test(NAME forever_liquid_reference_71037
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/test_forever_liquid_reference.py"
+          --corpus "${NOGGIT_FOREVER_LIQUID_REFERENCE_DIR}")
+    endif()
+  elseif(NOGGIT_FOREVER_LIQUID_REFERENCE_DIR)
+    message(STATUS "The Forever liquid reference corpus test requires Python 3.10 or newer.")
+  endif()
   set(forever_save_source "${CMAKE_CURRENT_BINARY_DIR}/forever-save-regression.cpp")
   set(forever_save_generator "${CMAKE_CURRENT_LIST_DIR}/../tools/prepare-forever-save-regression.py")
   add_custom_command(OUTPUT "${forever_save_source}"

@@ -1,0 +1,74 @@
+{
+  "formatVersion": 1,
+  "product": "wowf",
+  "build": "1.60.1.71037",
+  "map": "Azeroth",
+  "corpus": "31,26 shoreline experiment",
+  "selection": "The controlled 31,26 interior sample and its full 3×3 WDT neighborhood. The target texture and object splits, WDL and occlusion table are preservation controls.",
+  "archiveMetadata": "https://forever.rexas.tools/api/file/{fileDataID}?builds=wowf%401.60.1.71037",
+  "archiveAssets": "https://forever.rexas.tools/api/file/{fileDataID}/raw?b=wowf%401.60.1.71037",
+  "wdt": {"file": "azeroth.wdt", "fileDataID": 775971, "size": 294988, "cascContentKey": "e4fb77fc12097f3b41adf2aac2d945e7", "sha256": "160452dec4c2b0ae4cbe7468ce52fee91ac7ec521d2cb0f28e955def0d087137"},
+  "companions": {
+    "wdl": {"file": "azeroth.wdl", "fileDataID": 775970, "size": 872364, "cascContentKey": "d2023c10b1d8cce96cc94408202fcf8f", "sha256": "fe7a78146e4d14aa50bce5e154fee592b4c47eba431a8d5f6a5966a24d826f6c"},
+    "occ": {"file": "azeroth_occ.wdt", "fileDataID": 1101056, "size": 434268, "cascContentKey": "f27ee6e724b3497e74eb92223a17a704", "sha256": "f4934de4696914f8ed7b6f054c3a9a7b2f6680777dfc989c61c153e24d721029"},
+    "tex0": {"file": "azeroth_31_26_tex0.adt", "fileDataID": 777720, "size": 1265544, "cascContentKey": "8ce63eb16b24741afaf407dab6e25d2c", "sha256": "aa9fa64153c627a264d287635ccaba13a4e7e89158912cfb636265e9ec30aef8"},
+    "obj0": {"file": "azeroth_31_26_obj0.adt", "fileDataID": 777718, "size": 17880, "cascContentKey": "468ac34d7d42d49fe1b4437ae71e9e9b", "sha256": "8a4c8a027648d5c7a5a10c0b33dda5b17d4515c999f9449ad05e5ff6e7a64826"},
+    "obj1": {"file": "azeroth_31_26_obj1.adt", "fileDataID": 777719, "size": 20412, "cascContentKey": "402d57ab79ff8f85ff6db288be8dd85c", "sha256": "da334e8bfc759b18ba26470117a5475ab1bdbfa63f092570060f21a3dcec62f2"}
+  },
+  "tiles": [
+    {
+      "x": 30, "y": 25,
+      "kinds": ["fully-wet", "ocean", "pbr"],
+      "root": {"file": "azeroth_30_25.adt", "fileDataID": 777512, "size": 567852, "cascContentKey": "7c0d70dba9af8ee72a7ed60ab81a6f89", "sha256": "edb672380a83149463b77aa4c814ea56f673ca853de4b4f2d21e844289ad41cb"},
+      "lod": {"file": "azeroth_30_25_lod.adt", "fileDataID": 1286840, "size": 499504, "cascContentKey": "0e8615c6324f49d60711da9ca00906cf", "sha256": "74d7a69c2e0caf72603a7329abf96b8bdf24c6ff49d6d1a16fe270eb45082df7"}
+    },
+    {
+      "x": 30, "y": 26,
+      "kinds": ["ocean", "pbr"],
+      "root": {"file": "azeroth_30_26.adt", "fileDataID": 777517, "size": 473523, "cascContentKey": "f82f2c97bfbcd3ab2833ec7e8b145409", "sha256": "086a05667d4df98c0d4d0c75981ff60dbeabf4fa4a0fa0d184527b638611538c"},
+      "lod": {"file": "azeroth_30_26_lod.adt", "fileDataID": 1286882, "size": 549212, "cascContentKey": "71c01ffbf397348ab80c9dd248240733", "sha256": "85294b850e2b4f87cd4250d234a0f927fe4ce3aeddb772922b950e6498aa2283"}
+    },
+    {
+      "x": 30, "y": 27,
+      "kinds": ["lake", "pbr"],
+      "root": {"file": "azeroth_30_27.adt", "fileDataID": 777522, "size": 463248, "cascContentKey": "872245f131cb1022e203d0dc4524022f", "sha256": "c40e3ed33f125b1591e549b07440b7ce277334409d15d1b6f537c506cbbfeef4"},
+      "lod": {"file": "azeroth_30_27_lod.adt", "fileDataID": 1286927, "size": 397056, "cascContentKey": "913ab3bebc1352466760834b87bcc410", "sha256": "8a303699320a4c6f3a76c57a56352cdfc710d77ec74c7e84abc7cc68952d6096"}
+    },
+    {
+      "x": 31, "y": 25,
+      "kinds": ["fully-wet", "ocean", "pbr"],
+      "root": {"file": "azeroth_31_25.adt", "fileDataID": 777712, "size": 568284, "cascContentKey": "fdccdf1ec5245e2a816989ef8db219d3", "sha256": "0bfaf13e5c3c2eb63cb7f02f1fcf8a993d16067b7434ca266012273bf8983c55"},
+      "lod": {"file": "azeroth_31_25_lod.adt", "fileDataID": 1286841, "size": 452866, "cascContentKey": "721aea05922716c5c5c012564aa5266b", "sha256": "bcf59547a7658a4c50194963067cfa45ea61eb69458c3d1ffe40fcf07f1ba773"}
+    },
+    {
+      "x": 31, "y": 26,
+      "kinds": ["ocean", "pbr"],
+      "root": {"file": "azeroth_31_26.adt", "fileDataID": 777717, "size": 502075, "cascContentKey": "bcfae50911eb3b2a2a9e370ab6ab194f", "sha256": "bfe40ebf98f30a94c8fa6536aaf48f95fac2664b843293c06191df6f91ac2e83"},
+      "lod": {"file": "azeroth_31_26_lod.adt", "fileDataID": 1286884, "size": 413620, "cascContentKey": "bd8c7832e35d5b058b3272d430c986fb", "sha256": "bb0c046093bb65cb1c46ca3bbff837ef7c1dfb7707253be497e0c609efdca52b"}
+    },
+    {
+      "x": 31, "y": 27,
+      "kinds": ["lake", "pbr"],
+      "root": {"file": "azeroth_31_27.adt", "fileDataID": 777722, "size": 471354, "cascContentKey": "fb2d94ed70a4508f978267ccaf6d901b", "sha256": "55ac5d6bc3a84cb2bc47abc2afd753e49b2caeb5bff8d9884ca109509822de0f"},
+      "lod": {"file": "azeroth_31_27_lod.adt", "fileDataID": 1286929, "size": 389272, "cascContentKey": "a27171e875fcbef20f0a022b843f7310", "sha256": "9d9ff914a6721a1adc076811448b3d9cb64b7d3be144f23bcf6af34f288064fc"}
+    },
+    {
+      "x": 32, "y": 25,
+      "kinds": ["fully-wet", "ocean", "pbr"],
+      "root": {"file": "azeroth_32_25.adt", "fileDataID": 777912, "size": 568284, "cascContentKey": "cb61b9abeef252127e07f2bb61702aeb", "sha256": "8962361c1ab5afab512897892d8fc301143e663451dc94be731cc2446a393291"},
+      "lod": {"file": "azeroth_32_25_lod.adt", "fileDataID": 1286842, "size": 463892, "cascContentKey": "6f58515979c54cd71c0ed9bfca0c59f2", "sha256": "0b86ee0d8a68155c0ebed3e4c80da2d449bde093d1a877528f0aa33c3a5bc298"}
+    },
+    {
+      "x": 32, "y": 26,
+      "kinds": ["lake", "mixed-liquid-types", "ocean", "pbr"],
+      "root": {"file": "azeroth_32_26.adt", "fileDataID": 777917, "size": 492730, "cascContentKey": "79bbee39d6da061c42d8601bee523b0d", "sha256": "bc7d9c74d1e2106ca974c471590284694a797d6326a2540e12c02af5807c77ef"},
+      "lod": {"file": "azeroth_32_26_lod.adt", "fileDataID": 1286885, "size": 429336, "cascContentKey": "b78e53802d78c80c81956fd44683972a", "sha256": "ee8e161ab187715773bba06d4fdf5b407d00b8b402eafc2cdd2ecc4cf4d25a49"}
+    },
+    {
+      "x": 32, "y": 27,
+      "kinds": ["lake", "pbr"],
+      "root": {"file": "azeroth_32_27.adt", "fileDataID": 777922, "size": 492834, "cascContentKey": "2cc19e385075d178d5214a7d5d31ac85", "sha256": "cc12d6e39762968e04a8a62aa9a9f6919b2fbe02bb2c9930a2a1c04281307439"},
+      "lod": {"file": "azeroth_32_27_lod.adt", "fileDataID": 1286931, "size": 395760, "cascContentKey": "bc5d599b7eb989e5f2d781d1f1437509", "sha256": "99069b704c07994752c6db0a168a0b4f97e00408528ea13e53822d2c037c0557"}
+    }
+  ]
+}

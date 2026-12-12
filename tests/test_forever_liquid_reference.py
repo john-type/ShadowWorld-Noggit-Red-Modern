@@ -270,6 +270,34 @@ class WireAndDepthTests(unittest.TestCase):
 
 
 class ShorelineTests(unittest.TestCase):
+    def test_added_seed_candidate_refuses_ambiguous_or_unverified_stock(self):
+        cells = {(x, y): (SimpleNamespace(heights=(0.0,) * 4),)
+                 for x in range(63, 66) for y in range(63, 66)}
+        neighbors = {(10 + dx, 10 + dy): SimpleNamespace(cells={})
+                     for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx or dy}
+        case = {"x": 10, "y": 10, "cells": cells, "lod_chunks": {"MALP": b""}}
+        before = SimpleNamespace(**case, terrain_cell=lambda x, y: (-1.,) * 4 + (
+            -1. if (x, y) == (64, 64) else 1.,))
+        after = SimpleNamespace(**case, terrain_cell=lambda x, y: (-1.,) * 4 + (1.,))
+        original = shoreline.generate(before, neighbors)
+        before.masd = [(*struct.unpack("<2e", struct.pack("<2H", distance, direction)), 0., 0.)
+                       for distance, direction in zip(original["distance_words"], original["direction_words"])]
+
+        report = shoreline.compare_edit(before, after, neighbors, neighbors)
+        self.assertEqual(report["status"], "model_disagreement")
+        self.assertFalse(report["native_exact"])
+        self.assertEqual(report["added_seed"], [66, 66])
+        self.assertEqual(report["changes"], [])
+        self.assertEqual(report["models"]["exact_euclidean_x_then_y"]["changed_labels"], 1)
+        self.assertEqual(report["models"]["exact_euclidean_y_then_x"]["changed_predecessor_disagreements"], 1)
+        self.assertGreater(report["models"]["jump_flood_tile_halves"]["changed_labels"], 1)
+
+        missing = shoreline.compare_edit(before, after, {}, neighbors)
+        self.assertEqual((missing["status"], missing["changes"]), ("incomplete_source_window", []))
+        before.masd[0] = 0., 0., 0., 0.
+        corrupt = shoreline.compare_edit(before, after, neighbors, neighbors)
+        self.assertEqual((corrupt["status"], corrupt["changes"]), ("stock_reference_disagreement", []))
+
     def test_native_tie_witness_rejects_fixed_seed_order(self):
         seeds = {(0, 1), (2, 1)}
         nearest = shoreline.nearest_seeds(seeds, side=4)
@@ -377,6 +405,39 @@ class PatchTests(unittest.TestCase):
         self.assertEqual(generated["stock_layout_replay"]["payload_hex"], data.hex())
         self.assertFalse(generated["candidate"]["native_binary_available"])
 
+    def test_non_slicing_partition_splits_authored_records_and_runs(self):
+        center = {(1, 1)}
+        arms = {(x, y) for x in range(3) for y in range(3)} - center
+        root = root_asset({(0, 0): [layer(WATER, arms), layer(SECOND_WATER, center)]})
+        wire = b"".join(liquid_patch(box) for box in
+                        ((1, 2, 3, 3), (0, 0, 2, 1), (2, 0, 3, 2), (0, 1, 1, 3)))
+        wire += liquid_patch((1, 1, 2, 2), SECOND_WATER)
+        tile = decode_tile(1, 2, root, lod_asset(patches=wire))
+        report = patches.analyze(tile, {})["subdivision"]
+        self.assertFalse(report["native_slicing_partition"])
+        self.assertEqual(report["unobstructed_same_identity_pair_merges"], [])
+        evidence = report["source_primitives"]
+        authored = evidence["first_active_mh2o_records"]
+        self.assertEqual((authored["compared"], authored["split"]), (2, 1))
+        self.assertEqual(authored["first_split"], [{"native_record": index, "example_cell": cell}
+                                                  for index, cell in enumerate(((1, 2), (0, 0), (2, 0), (0, 1)))])
+        self.assertFalse(evidence["first_active_cell_scan_matches_native_record_order"])
+        for name in ("horizontal_runs", "vertical_runs", "chunk_bounded_horizontal_runs", "chunk_bounded_vertical_runs"):
+            with self.subTest(name=name):
+                self.assertEqual((evidence[name]["compared"], evidence[name]["split"]), (5, 2))
+
+    def test_center_only_crossing_preserves_native_patch_replay(self):
+        root = root_asset({(0, 0): [layer(WATER, {(0, 0)})]})
+        wire = liquid_patch((0, 0, 1, 1), tessellation=bytes([7] * 8))
+        tile = decode_tile(1, 2, root, lod_asset(patches=wire))
+        where = tile.x, tile.y
+        edited = apply_edits({where: tile}, {"formatVersion": 1,
+                              "terrain": [{"tile": list(where), "x": 1, "y": 1, "height": 5.25}]})[where]
+        self.assertEqual(tile.terrain_cell(0, 0), (0.0,) * 5)
+        self.assertEqual(edited.terrain_cell(0, 0), (0.0, 0.0, 0.0, 0.0, 5.25))
+        self.assertEqual(patches.generate_authored(tile, {}, pbr=True), patches.generate_authored(edited, {}, pbr=True))
+        self.assertEqual(patches.generate(edited, {})["stock_layout_replay"]["payload_hex"], wire.hex())
+
     def test_invalid_patch_bounds_and_non_finite_surface_fail_closed(self):
         root = root_asset({(0, 0): [layer(WATER, {(0, 0)})]})
         wet = literal_mlld(bytes(SAMPLES), mask_for({(0, 0)}))
@@ -392,6 +453,7 @@ class PatchTests(unittest.TestCase):
         tile = decode_tile(1, 2, root, lod_asset(visible, stock, bytes(132 ** 2 * 8)))
         report = patches.analyze(tile, {})
         self.assertEqual((report["missing_cells"], report["foreign_cells"], report["rectangle_overlaps"]), (0, 1, 1))
+        self.assertIsNone(report["subdivision"]["source_primitives"])
         self.assertFalse(report["candidate_exact_geometry"])
         generated = patches.generate(tile, {})
         self.assertNotIn("payload_hex", generated["stock_layout_replay"])

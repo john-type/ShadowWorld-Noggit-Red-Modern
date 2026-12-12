@@ -70,6 +70,8 @@ For the independent holdout the shared-datum disagreements from LOD 0 through 3 
 
 ## Controlled authored edit
 
+The same source edit now has an isolated native ROOT/LOD experiment. Its separate report records all changed terrain faces and liquid words, and the emitted pair carries a non-native-exact MASD propagation result for client testing. [Native shoreline experiment and reproduction](forever-shoreline-experiment.md)
+
 `--edits` implies `--authored`. Save the JSON below as `C:/NoggitLab/shoreline-center.json` and generate stock and edited sidecars into previously unused paths.
 
 ```json
@@ -92,7 +94,7 @@ In stock 31,26 the flat ocean cell `(14,22)` has a 0-yard surface, a highest ter
 
 1. Complete the source neighborhoods for the remaining dense-height and seed-propagation witnesses. Test native distance ordering, half-precision write stages, and more near-threshold depth controls. Retain mismatches that are compatible with lost input precision for comparison with client or authoring evidence.
 2. Establish a native, non-slicing MALP decomposition and deterministic record order. Validate empty and layered boundaries, long connections, and the edge and corner rules with complete neighboring coverage.
-3. Use one flat, fully authenticated shoreline or underwater control for the first isolated native export. Check all affected MH2O, MLLD, MASD and MALP fields, seams and four terrain LODs against a predeclared expectation. Begin with the center-only case above to constrain the changed fields. Keep terrain, water and object validation enabled and stage the entire dependency group before any project write.
+3. Use the isolated, fully authenticated 31,26 control to establish the first client result. Its receipt accounts for all affected MH2O, MLLD, MASD, MALP, terrain LOD and seam data. The lab records the remaining propagation uncertainty and keeps the production validation path intact.
 4. Verify the corresponding stock and experimental tiles in an isolated 71037 client at near and distant detail levels. Confirm shoreline, fog/depth shading, culling and continuity with separate clips. A passing decoded file comparison alone is insufficient for enabling native liquid writes.
 
 ## Regression commands

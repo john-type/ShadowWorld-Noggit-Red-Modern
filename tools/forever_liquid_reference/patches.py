@@ -5,6 +5,8 @@ from itertools import combinations, product
 from math import gcd, isfinite
 from struct import Struct
 
+from .formats import assemble_cells
+
 
 _MALP = Struct("<4BHHIIffII")
 _TESSELLATION = Struct("<II")
@@ -143,6 +145,11 @@ def _audit(cells, patches):
                                   for a, b in combinations(patches, 2)),
         "record_details": details,
     }
+
+
+def _valid_partition(audit):
+    return not any(audit[field] for field in ("missing_cells", "duplicate_cells", "foreign_cells", "loose_records",
+                                               "rectangle_overlaps"))
 
 
 def _rectangle_edges(rectangle):
@@ -307,7 +314,65 @@ def _is_slicing_partition(boxes):
     return False
 
 
-def _subdivision_audit(patches):
+def _first_active_source_records(layers):
+    covered = set()
+    for layer in layers:
+        active = set(assemble_cells((layer,)))
+        if first_active := active - covered:
+            yield first_active
+        covered.update(active)
+
+
+def _active_runs(cells, axis, within_chunk):
+    run = []
+    for point in sorted(cells, key=lambda point: (point[1 - axis], point[axis])):
+        if run:
+            previous = run[-1]
+            contiguous = (point[1 - axis] == previous[1 - axis] and point[axis] == previous[axis] + 1)
+            crosses_chunk = within_chunk and point[axis] % 8 == 0
+            if not contiguous or crosses_chunk or _key(cells[point]) != _key(cells[previous]):
+                yield run
+                run = []
+        run.append(point)
+    if run:
+        yield run
+
+
+def _primitive_splits(primitives, assignments):
+    compared = split = 0
+    first = None
+    for points in primitives:
+        compared += 1
+        records = sorted({assignments[point] for point in points})
+        if len(records) <= 1:
+            continue
+        split += 1
+        if first is None:
+            first = [{"native_record": index, "example_cell": min(point for point in points if assignments[point] == index)}
+                     for index in records]
+    return {"compared": compared, "split": split, "first_split": first}
+
+
+def _source_primitive_audit(tile, cells, patches):
+    assignments = {}
+    for index, (x0, y0, x1, y1) in enumerate(map(_rectangle, patches)):
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                if (x, y) in cells:
+                    assignments[x, y] = index
+    authored_order = tuple(dict.fromkeys(assignments[point] for point in cells))
+    return {
+        "first_active_mh2o_records": _primitive_splits(_first_active_source_records(tile.layers), assignments),
+        "horizontal_runs": _primitive_splits(_active_runs(cells, 0, False), assignments),
+        "vertical_runs": _primitive_splits(_active_runs(cells, 1, False), assignments),
+        "chunk_bounded_horizontal_runs": _primitive_splits(_active_runs(cells, 0, True), assignments),
+        "chunk_bounded_vertical_runs": _primitive_splits(_active_runs(cells, 1, True), assignments),
+        "first_active_cell_scan_matches_native_record_order": authored_order == tuple(range(len(patches))),
+    }
+
+
+def _subdivision_audit(tile, cells, audit):
+    patches = tile.patches
     boxes = [_rectangle(patch) for patch in patches]
     unobstructed = []
     for i, j in combinations(range(len(patches)), 2):
@@ -318,7 +383,9 @@ def _subdivision_audit(patches):
         if all(k in (i, j) or not _overlap(hull, box) for k, box in enumerate(boxes)):
             unobstructed.append((i, j))
     return {"native_slicing_partition": _is_slicing_partition(boxes) if boxes else None,
-            "unobstructed_same_identity_pair_merges": unobstructed}
+            "unobstructed_same_identity_pair_merges": unobstructed,
+            "source_primitives": _source_primitive_audit(tile, cells, patches)
+            if boxes and _valid_partition(audit) else None}
 
 
 def _corner_records(tile):
@@ -440,7 +507,7 @@ def analyze(tile, neighbors):
     geometry = sorted((record["liquid"], record["rectangle"]) for record in candidate)
     return {**stock, "representation": representation, "candidate_records": len(candidate),
             "candidate_exact_geometry": geometry == expected if tile.patches and not tile.legacy_mesh else None,
-            "subdivision": _subdivision_audit(tile.patches),
+            "subdivision": _subdivision_audit(tile, cells, stock),
             "inferred_tessellation": _inferred_tessellation_audit(tile, neighbors),
             "seam_tessellation": _seam_tessellation(tile, neighbors)}
 
@@ -453,9 +520,8 @@ def generate(tile, neighbors):
     candidate = [] if tile.legacy_mesh else _candidate(cells)
     native = tile.lod_chunks.get("MALP")
     reference = {"status": "unverified" if native is not None else "absent"}
-    if representation == "pbr_patches" and native is not None and stock["matched_surface_bounds"] == stock["records"] and not any(
-            stock[field] for field in ("missing_cells", "duplicate_cells", "foreign_cells", "loose_records",
-                                       "rectangle_overlaps")):
+    if (representation == "pbr_patches" and native is not None
+            and stock["matched_surface_bounds"] == stock["records"] and _valid_partition(stock)):
         replay = bytearray()
         for patch, detail in zip(tile.patches, stock["record_details"]):
             replay.extend(_MALP.pack(*_rectangle(patch), *_key(patch), patch.field8, patch.field12,

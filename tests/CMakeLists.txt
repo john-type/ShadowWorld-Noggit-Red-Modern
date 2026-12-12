@@ -10,6 +10,7 @@ set(NOGGIT_FOREVER_WET_FIXTURE_DIR "" CACHE PATH "Directory containing original 
 set(NOGGIT_FOREVER_SEAM_PROJECT_FIXTURE_DIR "" CACHE PATH "Directory containing the optional Azeroth 31,26 and 32,26 project ROOT and LOD fixtures")
 set(NOGGIT_FOREVER_LIQUID_REFERENCE_DIR "" CACHE PATH "Directory containing the optional authenticated Forever 71037 liquid reference corpus")
 set(NOGGIT_FOREVER_LIQUID_HOLDOUT_DIR "" CACHE PATH "Directory containing the independent authenticated Forever 71037 liquid holdout corpus")
+set(NOGGIT_FOREVER_SHORELINE_FIXTURE_DIR "" CACHE PATH "Directory containing the authenticated Forever 71037 native shoreline experiment fixtures")
 function(noggit_test name)
   cmake_parse_arguments(TEST "" "" "ARGS" ${ARGN})
   add_executable(${name} ${TEST_UNPARSED_ARGUMENTS})
@@ -28,6 +29,8 @@ target_include_directories(retail_asset_loading PRIVATE "${NOGGIT_SOURCE}/extern
 noggit_test(uid_geometry uid_geometry.cpp "${NOGGIT_SOURCE}/noggit/formats/adt/UidRepairGeometry.cpp")
 noggit_test(terrain_lod_updater terrain_lod_updater.cpp
   "${NOGGIT_SOURCE}/noggit/formats/adt/TerrainLodUpdater.cpp")
+add_executable(forever_shoreline_terrain "${CMAKE_CURRENT_LIST_DIR}/../tools/forever_shoreline_experiment/terrain_geometry.cpp")
+target_include_directories(forever_shoreline_terrain PRIVATE "${NOGGIT_SOURCE}" "${NOGGIT_SOURCE}/external")
 if(NOGGIT_FOREVER_WET_FIXTURE_DIR)
   foreach(tile IN ITEMS 31_26 31_27 31_30 32_26 33_49)
     if(EXISTS "${NOGGIT_FOREVER_WET_FIXTURE_DIR}/azeroth_${tile}.adt"
@@ -85,8 +88,13 @@ if(Python3_Interpreter_FOUND)
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/test_forever_liquid_reference.py"
           --holdout "${NOGGIT_FOREVER_LIQUID_HOLDOUT_DIR}")
     endif()
-  elseif(NOGGIT_FOREVER_LIQUID_REFERENCE_DIR OR NOGGIT_FOREVER_LIQUID_HOLDOUT_DIR)
-    message(STATUS "The Forever liquid corpus tests require Python 3.10 or newer.")
+    if(NOGGIT_FOREVER_SHORELINE_FIXTURE_DIR)
+      add_test(NAME forever_shoreline_experiment_71037
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_LIST_DIR}/test_forever_shoreline_experiment.py"
+          --assets "${NOGGIT_FOREVER_SHORELINE_FIXTURE_DIR}" --terrain-tool "$<TARGET_FILE:forever_shoreline_terrain>")
+    endif()
+  elseif(NOGGIT_FOREVER_LIQUID_REFERENCE_DIR OR NOGGIT_FOREVER_LIQUID_HOLDOUT_DIR OR NOGGIT_FOREVER_SHORELINE_FIXTURE_DIR)
+    message(STATUS "The Forever liquid reference and shoreline tests require Python 3.10 or newer.")
   endif()
   set(forever_save_source "${CMAKE_CURRENT_BINARY_DIR}/forever-save-regression.cpp")
   set(forever_save_generator "${CMAKE_CURRENT_LIST_DIR}/../tools/prepare-forever-save-regression.py")

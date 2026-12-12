@@ -297,6 +297,127 @@ def _encode_vector(source, x, y, signed_wet):
     return magnitude | (0 if signed_wet else 0x8000), direction
 
 
+def _propagation_models(seeds):
+    nearest = nearest_seeds(seeds)
+    return {
+        "exact_euclidean_x_then_y": nearest,
+        "exact_euclidean_y_then_x": nearest_seeds(seeds, ties="y_then_x"),
+        "encoded_distance_x_then_y": _rounded_nearest(seeds, nearest),
+        "vector_sweep_x_then_y": vector_sweep(seeds),
+        "jump_flood_x_then_y": jump_flood(seeds),
+        "jump_flood_tile_halves": jump_flood(seeds, steps=_halved_steps(SIDE // 2)),
+        "jump_flood_binary16_score": jump_flood(seeds, score="binary16_distance"),
+        "jump_flood_horizontal_correction": jump_flood(
+            seeds, steps=(*_halved_steps(128), 2), last_neighbors="horizontal"),
+        "jump_flood_rounded_incumbent": jump_flood(
+            seeds, steps=(*_halved_steps(128), 1), score="rounded_incumbent"),
+    }
+
+
+def _squared_distance(source, x, y):
+    return (source[0] - x) ** 2 + (source[1] - y) ** 2
+
+
+def compare_edit(before, after, before_neighbors, after_neighbors):
+    """Measure a single added-seed candidate against a complete stock MASD field.
+
+    All tested models must agree on the sparse delta and match the observed
+    predecessor for every changed label. Consensus is experimental evidence:
+    none of these selection models reproduces all stock rasters.
+    """
+    if (before.x, before.y) != (after.x, after.y):
+        raise ValueError("MASD propagation comparison requires the same tile")
+    report = {"status": "unsupported_edit", "native_exact": False, "changes": [], "models": {}}
+    if len(before.masd) != SIDE ** 2 or "MALP" not in before.lod_chunks:
+        return report
+    old_signs, old_seeds = _derived_window(before, before_neighbors)
+    new_signs, new_seeds = _derived_window(after, after_neighbors)
+    added, removed = new_seeds - old_seeds, old_seeds - new_seeds
+    report.update(old_seed_count=len(old_seeds), new_seed_count=len(new_seeds),
+                  added_seeds=sorted(added), removed_seeds=sorted(removed),
+                  unknown_source_samples=sum(old is None or new is None
+                                             for old, new in zip(old_signs, new_signs)),
+                  sign_change_count=sum(old != new for old, new in zip(old_signs, new_signs)
+                                        if old is not None and new is not None))
+    if report["unknown_source_samples"]:
+        report["status"] = "incomplete_source_window"
+        return report
+    if not old_seeds or len(added) != 1 or removed or report["sign_change_count"]:
+        return report
+    added_seed, = added
+    report["added_seed"] = list(added_seed)
+    stock_seeds = {(i % SIDE, i // SIDE) for i, sample in enumerate(before.masd) if sample[0] == 0}
+    if old_seeds != stock_seeds:
+        report["status"] = "stock_reference_disagreement"
+        return report
+    stock_labels, stock_words = [], []
+    for i, (sample, sign) in enumerate(zip(before.masd, old_signs)):
+        x, y = i % SIDE, i // SIDE
+        label = _recover_stock(sample, x, y)
+        observed_words = half_word(sample[0]), half_word(sample[1])
+        if label not in old_seeds or observed_words != _encode_vector(label, x, y, sign):
+            report["status"] = "stock_reference_disagreement"
+            return report
+        stock_labels.append(label)
+        stock_words.append(observed_words)
+
+    old_models, new_models = _propagation_models(old_seeds), _propagation_models(new_seeds)
+    nearest = old_models["exact_euclidean_x_then_y"]
+    exact_ties = []
+    strict_count = 0
+    for i, nearest_seed in enumerate(nearest):
+        x, y = i % SIDE, i // SIDE
+        new_distance, old_distance = (_squared_distance(seed, x, y) for seed in (added_seed, nearest_seed))
+        strict_count += new_distance < old_distance
+        if new_distance == old_distance:
+            exact_ties.append([x, y])
+    report["strict_nearest_candidate_count"] = strict_count
+    report["equal_nearest_candidate_count"] = len(exact_ties)
+    report["equal_nearest_candidates"] = exact_ties
+
+    def get_change(index, new_label):
+        x, y = index % SIDE, index // SIDE
+        old_distance, old_direction = stock_words[index]
+        new_distance, new_direction = _encode_vector(new_label, x, y, new_signs[index])
+        return {"index": index, "raster": [x, y],
+                "stock_seed": list(stock_labels[index]), "candidate_seed": list(new_label),
+                "old_distance": old_distance, "new_distance": new_distance,
+                "old_direction": old_direction, "new_direction": new_direction}
+
+    consensus = None
+    any_predecessor_disagreement = any_model_disagreement = False
+    for name, old_labels in old_models.items():
+        new_labels = new_models[name]
+        changed = [i for i, (old, new) in enumerate(zip(old_labels, new_labels)) if old != new]
+        changes = [get_change(i, new_labels[i]) for i in changed]
+        baseline_disagreements = sum(label != stock for label, stock in zip(old_labels, stock_labels))
+        predecessor_disagreements = sum(old_labels[i] != stock_labels[i] for i in changed)
+        report["models"][name] = {
+            "changed_labels": len(changes), "distance_changes": sum(
+                row["old_distance"] != row["new_distance"] for row in changes),
+            "direction_changes": sum(row["old_direction"] != row["new_direction"] for row in changes),
+            "whole_stock_label_disagreements": baseline_disagreements,
+            "changed_predecessor_disagreements": predecessor_disagreements,
+        }
+        any_predecessor_disagreement |= predecessor_disagreements != 0
+        if consensus is None:
+            consensus = changes
+        else:
+            any_model_disagreement |= changes != consensus
+    if any_predecessor_disagreement or any_model_disagreement:
+        report["status"] = "model_disagreement"
+        return report
+    if not consensus or any(row["candidate_seed"] != list(added_seed) for row in consensus):
+        return report
+    x_coordinates, y_coordinates = zip(*(row["raster"] for row in consensus))
+    report.update(status="consensus_candidate", changes=consensus,
+                  shared_apron_change_count=sum(x < 2 * APRON or x >= TILE_SIDE or
+                                                y < 2 * APRON or y >= TILE_SIDE
+                                                for x, y in zip(x_coordinates, y_coordinates)),
+                  raster_bounds=[min(x_coordinates), min(y_coordinates), max(x_coordinates), max(y_coordinates)])
+    return report
+
+
 def _comparison(samples, labels, known_sources):
     result = dict(compared=0, distance_matches=0, signed_distance_matches=0,
                   direction_matches=0, selected_seed_matches=0, equal_distance_other_seed=0,
@@ -416,22 +537,8 @@ def analyze(tile, neighbors):
             classification["nonzero_sign_tested"] += 1
             classification["nonzero_sign_matches"] += (sample[0] > 0) == wet
 
-    nearest = nearest_seeds(seeds)
-    algorithms = {
-        "exact_euclidean_x_then_y": nearest,
-        "exact_euclidean_y_then_x": nearest_seeds(seeds, ties="y_then_x"),
-        "encoded_distance_x_then_y": _rounded_nearest(seeds, nearest),
-        "vector_sweep_x_then_y": vector_sweep(seeds),
-        "jump_flood_x_then_y": jump_flood(seeds),
-        "jump_flood_tile_halves": jump_flood(seeds, steps=_halved_steps(SIDE // 2)),
-        "jump_flood_binary16_score": jump_flood(seeds, score="binary16_distance"),
-        # This schedule scored best among the variants tested on the
-        # discovery corpus. It stays a benchmark, separate from generation.
-        "jump_flood_horizontal_correction": jump_flood(
-            seeds, steps=(*_halved_steps(128), 2), last_neighbors="horizontal"),
-        "jump_flood_rounded_incumbent": jump_flood(
-            seeds, steps=(*_halved_steps(128), 1), score="rounded_incumbent"),
-    }
+    algorithms = _propagation_models(seeds)
+    nearest = algorithms["exact_euclidean_x_then_y"]
     # These tests isolate propagation from seed classification. Generation
     # never takes seeds from the native raster it is intended to reproduce.
     return {"present": True, "stock_seed_count": len(seeds), "derived_seed_count": len(predicted_seeds),
